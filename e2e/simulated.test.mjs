@@ -457,15 +457,13 @@ describe("every hook and command against good answers", { concurrency: 8 }, () =
     })
   );
 
-  test("ingest --note --json stores only the note text (F-plugin-1)", async (t) =>
+  test("ingest --note --json stores only the note text", async () =>
     isolated("note-json", {}, async ({ sim, sb }) => {
       const run = await sb.run(["ingest", "--note", "--json", "Standups", "moved", "to", "ten."]);
       assert.equal(run.code, 0, run.stderr);
       const stored = JSON.parse(sim.requests[0].form.memories)[0].text;
-      await expectCorrect(t, "F-plugin-1", () => {
-        assert.equal(stored, "Standups moved to ten.");
-        assert.ok(parseStdoutJson(run.stdout), "--json printed no JSON");
-      });
+      assert.equal(stored, "Standups moved to ten.");
+      assert.ok(parseStdoutJson(run.stdout), "--json printed no JSON");
     })
   );
 });

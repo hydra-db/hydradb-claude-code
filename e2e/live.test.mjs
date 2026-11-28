@@ -270,7 +270,7 @@ scenario("alias.remember", { covers: ["alias:remember"] }, () => {
   assert.ok(seed.ids.noteByText[TEXT.remember], "the remembered note is not stored with its exact text");
 });
 
-scenario("ingest.memory.note_json_flag", { finding: "F-plugin-1" }, () => {
+scenario("ingest.memory.note_json_flag", {}, () => {
   const stored = Object.keys(seed.ids.noteByText).find((text) => text.includes(token("own")));
   assert.equal(stored, TEXT.noteJson, "the stored note is not the text the user gave");
   assert.ok(parseStdoutJson(seed.runs.noteJson.stdout), "--json printed no JSON");

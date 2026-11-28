@@ -766,7 +766,8 @@ async function handleLastRecall(args) {
 }
 
 async function handleRemember(args) {
-  const text = args.join(" ").trim();
+  const jsonMode = args.includes("--json");
+  const text = args.filter((arg) => arg !== "--json").join(" ").trim();
   if (!text) {
     throw new Error("remember requires text");
   }
@@ -781,6 +782,7 @@ async function handleRemember(args) {
     throw new Error("remember content was empty after redaction");
   }
 
+  const sourceId = `manual-memory:${Date.now()}`;
   const remembered = await runtime.client.addTextMemory(sanitizedText, {
     infer: true,
     isMarkdown: /[#*_`>-]/.test(sanitizedText),
@@ -789,9 +791,14 @@ async function handleRemember(args) {
     customInstructions:
       runtime.configResult.config.memoryCustomInstructions ||
       DEFAULT_MEMORY_CAPTURE_INSTRUCTIONS,
-    sourceId: `manual-memory:${Date.now()}`
+    sourceId
   });
   assertIngestAccepted(remembered, "remember");
+
+  if (jsonMode) {
+    emitJson({ sourceId, redacted: wasRedacted(text, sanitizedText) });
+    return;
+  }
 
   process.stdout.write(
     wasRedacted(text, sanitizedText)
@@ -967,7 +974,7 @@ async function handleIngest(args) {
   }
   const noteIndex = args.indexOf("--note");
   if (noteIndex !== -1) {
-    await handleRemember(args.slice(noteIndex + 1));
+    await handleRemember([...args.slice(0, noteIndex), ...args.slice(noteIndex + 1)]);
     return;
   }
   await handleSyncWorkspace(args);
