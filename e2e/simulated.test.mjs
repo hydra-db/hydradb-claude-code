@@ -489,7 +489,7 @@ describe("whole run", () => {
     assert.equal(marked.length, 0);
   });
 
-  test("npm run check sends no request from a configured shell (F-plugin-2)", async (t) =>
+  test("npm run check sends no request from a configured shell", async () =>
     isolated("check-env", {}, async ({ sim }) => {
       // A developer shell configured for HydraDB; check.mjs passes it to its subprocesses.
       const run = await runProcess(process.execPath, [path.join(PLUGIN_ROOT, "scripts", "check.mjs")], {
@@ -506,10 +506,8 @@ describe("whole run", () => {
         }
       });
       const sent = sim.requests.map((request) => `${request.method} ${request.path} database=${request.json?.database}`);
-      await expectCorrect(t, "F-plugin-2", () => {
-        assert.deepEqual(sent, [], "the unit checks reached the configured API");
-        assert.equal(run.code, 0, run.stderr.slice(0, 400));
-      });
+      assert.deepEqual(sent, [], "the unit checks reached the configured API");
+      assert.equal(run.code, 0, run.stderr.slice(0, 400));
     })
   );
 });
