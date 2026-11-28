@@ -1,0 +1,651 @@
+{
+  "recorded_at": "2026-11-28T03:28:19.990Z",
+  "base_url": "[REDACTED:base-url]",
+  "families": {
+    "ingest": {
+      "400": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "success": false,
+          "data": null,
+          "error": {
+            "code": "INVALID_INPUT",
+            "message": "Invalid memories JSON: check that 'memories' is a valid JSON array of memory objects. See https://docs.hydradb.com/api-reference/v2/endpoint/ingest for usage details. "
+          },
+          "meta": {
+            "request_id": "9f442fd6-cc94-44b3-982d-93fa56f071d2",
+            "api_version": "2.0.1",
+            "latency_ms": 9.7
+          },
+          "detail": {
+            "error_code": "INVALID_INPUT",
+            "message": "Invalid memories JSON: check that 'memories' is a valid JSON array of memory objects. See https://docs.hydradb.com/api-reference/v2/endpoint/ingest for usage details. ",
+            "success": false
+          }
+        }
+      },
+      "401": {
+        "status": 401,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "www-authenticate": "Bearer realm=\"api\""
+        },
+        "body": {
+          "success": false,
+          "data": null,
+          "error": {
+            "code": "UNAUTHORIZED",
+            "message": "malformed API key"
+          },
+          "meta": {
+            "request_id": "518e0f8b-bc1c-4385-87b8-e32c27374201",
+            "api_version": "2.0.1",
+            "latency_ms": 0.1
+          },
+          "detail": {
+            "error_code": "UNAUTHORIZED",
+            "message": "malformed API key",
+            "success": false
+          }
+        }
+      },
+      "404": {
+        "status": 404,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "success": false,
+          "data": null,
+          "error": {
+            "code": "DATABASE_NOT_FOUND",
+            "message": "Database 'e2e-plugin-20261128032819-ihlc-missing' not found. Use GET /databases to list active databases."
+          },
+          "meta": {
+            "request_id": "c45182ff-9d0e-4de3-9382-89b24bbaeed2",
+            "api_version": "2.0.1",
+            "latency_ms": 12.9
+          },
+          "detail": {
+            "error_code": "DATABASE_NOT_FOUND",
+            "message": "Database 'e2e-plugin-20261128032819-ihlc-missing' not found. Use GET /databases to list active databases.",
+            "success": false
+          }
+        }
+      },
+      "ok_memory": {
+        "status": 202,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "success": true,
+          "data": {
+            "generation_started_at_ms": 1795836515309,
+            "success": true,
+            "message": "Memories queued for ingestion successfully. Ingestion is asynchronous: this 202 means the sources were accepted and queued, not indexed. Poll GET /context/status?database=<database>&id=<source_id> until each source's indexing_status reaches a terminal state (completed or errored) before querying. See https://docs.hydradb.com/api-reference/v2/endpoint/source-status for usage details. ",
+            "results": [
+              {
+                "id": "manual-memory:fixture",
+                "title": "Claude Code manual memory",
+                "status": "queued",
+                "infer": false,
+                "error": null,
+                "error_code": null
+              }
+            ],
+            "success_count": 1,
+            "failed_count": 0
+          },
+          "error": null,
+          "meta": {
+            "request_id": "58927b9c-f873-4d6f-b02d-6bfdad2b1ccb",
+            "api_version": "2.0.1",
+            "latency_ms": 232.8,
+            "tenant_id": "e2e-plugin-20261128032819-ihlc",
+            "database": "e2e-plugin-20261128032819-ihlc",
+            "sub_tenant_id": "mwbfgeu7tl",
+            "collection": "mwbfgeu7tl",
+            "source_type": "memory"
+          }
+        }
+      },
+      "ok_knowledge": {
+        "status": 202,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "success": true,
+          "data": {
+            "generation_started_at_ms": 1795836516047,
+            "success": true,
+            "message": "Knowledge uploaded successfully. Ingestion is asynchronous: this 202 means the sources were accepted and queued, not indexed. Poll GET /context/status?database=<database>&id=<source_id> until each source's indexing_status reaches a terminal state (completed or errored) before querying. See https://docs.hydradb.com/api-reference/v2/endpoint/source-status for usage details. ",
+            "results": [
+              {
+                "id": "claude-file:fixture",
+                "filename": "docs/fixture.md",
+                "status": "queued",
+                "error": null,
+                "error_code": null
+              }
+            ],
+            "success_count": 1,
+            "failed_count": 0
+          },
+          "error": null,
+          "meta": {
+            "request_id": "9fedb93d-01af-4b77-8086-d3b549bbf06e",
+            "api_version": "2.0.1",
+            "latency_ms": 172.6,
+            "tenant_id": "e2e-plugin-20261128032819-ihlc",
+            "database": "e2e-plugin-20261128032819-ihlc",
+            "sub_tenant_id": "mwbfgeu7tl",
+            "collection": "mwbfgeu7tl",
+            "source_type": "knowledge"
+          }
+        }
+      }
+    },
+    "query": {
+      "400": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "success": false,
+          "data": null,
+          "error": {
+            "code": "INVALID_INPUT",
+            "message": "mode must be one of \"fast\", \"thinking\", or \"auto\""
+          },
+          "meta": {
+            "request_id": "a640eaa3-dbb8-45a8-a992-ebd26573799d",
+            "api_version": "2.0.1",
+            "latency_ms": 10.2
+          },
+          "detail": {
+            "error_code": "INVALID_INPUT",
+            "message": "mode must be one of \"fast\", \"thinking\", or \"auto\"",
+            "success": false
+          }
+        }
+      },
+      "401": {
+        "status": 401,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "www-authenticate": "Bearer realm=\"api\""
+        },
+        "body": {
+          "success": false,
+          "data": null,
+          "error": {
+            "code": "UNAUTHORIZED",
+            "message": "malformed API key"
+          },
+          "meta": {
+            "request_id": "8e08a548-8eeb-4a4c-930a-af3e059bfc4c",
+            "api_version": "2.0.1",
+            "latency_ms": 0.1
+          },
+          "detail": {
+            "error_code": "UNAUTHORIZED",
+            "message": "malformed API key",
+            "success": false
+          }
+        }
+      },
+      "404": {
+        "status": 404,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "success": false,
+          "data": null,
+          "error": {
+            "code": "DATABASE_NOT_FOUND",
+            "message": "Database 'e2e-plugin-20261128032819-ihlc-missing' not found. Use GET /databases to list active databases."
+          },
+          "meta": {
+            "request_id": "c788ac69-4303-4210-b7cf-fe15a1a3ef2a",
+            "api_version": "2.0.1",
+            "latency_ms": 15
+          },
+          "detail": {
+            "error_code": "DATABASE_NOT_FOUND",
+            "message": "Database 'e2e-plugin-20261128032819-ihlc-missing' not found. Use GET /databases to list active databases.",
+            "success": false
+          }
+        }
+      },
+      "ok_memory": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "success": true,
+          "data": {
+            "tabular_data": null,
+            "chunks": [
+              {
+                "chunk_uuid": "manual-memory:fixture_chunk_0000",
+                "id": "manual-memory:fixture",
+                "chunk_content": "Recorded fixture memory: the deploy window is Tuesday.",
+                "source_type": "memory",
+                "source_upload_time": "2026-11-28T03:28:36.702824Z",
+                "source_title": "Claude Code manual memory",
+                "source_last_updated_time": "2026-11-28T03:28:36.702824Z",
+                "layout": null,
+                "relevancy_score": 0.724362112331602,
+                "additional_metadata": null,
+                "metadata": {},
+                "extra_context_ids": null
+              }
+            ],
+            "sources": [
+              {
+                "id": "manual-memory:fixture",
+                "title": "Claude Code manual memory",
+                "type": "memory",
+                "description": "",
+                "url": "",
+                "timestamp": "2026-11-28T03:28:36.702824Z",
+                "metadata": {},
+                "additional_metadata": {},
+                "app_kind": null,
+                "app_provider": null,
+                "app_external_id": null
+              }
+            ],
+            "graph_context": {
+              "query_paths": [],
+              "chunk_relations": [
+                {
+                  "triplets": [
+                    {
+                      "source": {
+                        "entity_id": "ad68e9d0e6533c04076521a9e57aacb5",
+                        "identifier": null,
+                        "name": "user",
+                        "namespace": "users",
+                        "type": "PERSON"
+                      },
+                      "relation": {
+                        "canonical_predicate": "has deploy window on",
+                        "chunk_id": "manual-memory:fixture_chunk_0000",
+                        "context": "The recorded fixture memory states the deploy window is Tuesday.",
+                        "raw_predicate": "has deploy window on",
+                        "relationship_id": "8c7b4635a1ea18eaf90442693c3f4a97",
+                        "source_entity_id": "ad68e9d0e6533c04076521a9e57aacb5",
+                        "target_entity_id": "3e745ba3c08f417eeee9ad71a052f00c",
+                        "temporal_details": null,
+                        "timestamp": 1795836521.349051
+                      },
+                      "target": {
+                        "entity_id": "3e745ba3c08f417eeee9ad71a052f00c",
+                        "identifier": null,
+                        "name": "tuesday",
+                        "namespace": "events",
+                        "type": "EVENT"
+                      }
+                    }
+                  ],
+                  "relevancy_score": 0.015320424306714776,
+                  "combined_context": "user has deploy window on tuesday: The recorded fixture memory states the deploy window is Tuesday.",
+                  "group_id": "p_0",
+                  "source_chunk_ids": [
+                    "manual-memory:fixture_chunk_0000"
+                  ]
+                }
+              ],
+              "chunk_id_to_group_ids": {
+                "manual-memory:fixture_chunk_0000": [
+                  "p_0"
+                ]
+              }
+            },
+            "additional_graph_context": {},
+            "additional_context": {},
+            "graph": {
+              "paths": [
+                {
+                  "triplets": [
+                    {
+                      "source": {
+                        "entity_id": "ad68e9d0e6533c04076521a9e57aacb5",
+                        "identifier": null,
+                        "name": "user",
+                        "namespace": "users",
+                        "type": "PERSON"
+                      },
+                      "relation": {
+                        "canonical_predicate": "has deploy window on",
+                        "chunk_id": "manual-memory:fixture_chunk_0000",
+                        "context": "The recorded fixture memory states the deploy window is Tuesday.",
+                        "raw_predicate": "has deploy window on",
+                        "relationship_id": "8c7b4635a1ea18eaf90442693c3f4a97",
+                        "source_entity_id": "ad68e9d0e6533c04076521a9e57aacb5",
+                        "target_entity_id": "3e745ba3c08f417eeee9ad71a052f00c",
+                        "temporal_details": null,
+                        "timestamp": 1795836521.349051
+                      },
+                      "target": {
+                        "entity_id": "3e745ba3c08f417eeee9ad71a052f00c",
+                        "identifier": null,
+                        "name": "tuesday",
+                        "namespace": "events",
+                        "type": "EVENT"
+                      }
+                    }
+                  ],
+                  "relevancy_score": 0.015320424306714776,
+                  "combined_context": "user has deploy window on tuesday: The recorded fixture memory states the deploy window is Tuesday.",
+                  "chunk_ids": [
+                    "manual-memory:fixture_chunk_0000"
+                  ]
+                }
+              ]
+            },
+            "forceful_relations": {
+              "declared": [],
+              "inferred": []
+            },
+            "llm_prompt": "# Instructions\n\nThis is the response markdown for the query: deploy window release train\n\nEach result below has one or both of these parts:\n- **Original content:** text from the original source document.\n- **Enriched content:** extra context added by enrichment on top of the original content, when there is any. It is not part of the source document.\n\n**Found:** 1 result across 1 source · 1 related fact\n\n## Results\n\nThe chunks retrieved for this query, ranked by relevance to it. Cite them by number, e.g. [1].\n\n### 1. Claude Code manual memory\n- **Relevance:** 0.72 · **Type:** memory\n- **Id:** manual-memory:fixture · **Last updated:** 2026-11-28T03:28:36.702824Z\n\n**Original content:**\nRecorded fixture memory: the deploy window is Tuesday.\n\n## Related facts\n\nFacts from the knowledge graph that connect entities in the results.\n\n- **user** —has deploy window on→ **tuesday** (relevance 0.02)\n  - evidence: \"The recorded fixture memory states the deploy window is Tuesday.\"\n\n## Sources\n\nThe documents the results above came from, each listed once.\n\n1. **Claude Code manual memory** (memory, id: manual-memory:fixture) — updated 2026-11-28T03:28:36.702824Z\n"
+          },
+          "error": null,
+          "meta": {
+            "request_id": "6462612e-9dde-4f05-b2fb-57452a1e0924",
+            "api_version": "2.0.1",
+            "latency_ms": 177.1,
+            "tenant_id": "e2e-plugin-20261128032819-ihlc",
+            "database": "e2e-plugin-20261128032819-ihlc",
+            "sub_tenant_id": "mwbfgeu7tl",
+            "collection": "mwbfgeu7tl",
+            "source_type": "memory"
+          }
+        }
+      },
+      "ok_knowledge": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "success": true,
+          "data": {
+            "tabular_data": null,
+            "chunks": [
+              {
+                "chunk_uuid": "claude-file:fixture_chunk_0000",
+                "id": "claude-file:fixture",
+                "chunk_content": "{\"acl_revision_captured\":true,\"acl_source_deployment_id\":\"free\",\"acl_admission_id\":\"20ad5aa9dbb8fd1e077bc3fdbdd4ed52\",\"acl_snapshot_signature\":\"b1639a26b01c46d1874ff93442fb54754cf5bd6982266687fba944278b3ca201\",\"acl_snapshot_signature_v3\":\"e7fd57db41cefce37b2fc3adcdefb83021ccdbdcea546dfca0b9342d235355a6\",\"id\":\"claude-file:fixture\",\"tenant_id\":\"e2e-plugin-20261128032819-ihlc\",\"sub_tenant_id\":\"\",\"title\":\"docs/fixture.md\",\"source\":\"claude-code-plugin\",\"description\":\"Workspace context synced from fixture\",\"url\":\"hydradb://workspace/fixture/docs/fixture.md\",\"timestamp\":\"2026-11-28T00:00:00.000Z\",\"content\":{\"text\":\"# Fixture\\nThe release train leaves on Thursdays.\",\"html_base64\":\"\",\"csv_base64\":\"\",\"markdown\":\"\",\"files\":[],\"layout\":[]},\"tenant_metadata\":{\"extension\":\".md\",\"relative_path\":\"docs/fixture.md\",\"workspace\":\"fixture\"},\"document_metadata\":{\"plugin\":\"hydradb\",\"size_bytes\":47},\"meta\":{},\"app_metadata\":{\"extension\":\".md\",\"relative_path\":\"docs/fixture.md\",\"workspace\":\"fixture\"},\"acl\":[]}",
+                "source_type": "document",
+                "source_upload_time": "2026-11-28T03:28:36.702375Z",
+                "source_title": "docs/fixture.md",
+                "source_last_updated_time": "2026-11-28T03:28:36.702375Z",
+                "layout": null,
+                "relevancy_score": 0.7599543976848293,
+                "additional_metadata": {
+                  "plugin": "hydradb",
+                  "size_bytes": 47
+                },
+                "metadata": {
+                  "extension": ".md",
+                  "relative_path": "docs/fixture.md",
+                  "workspace": "fixture"
+                },
+                "extra_context_ids": null
+              }
+            ],
+            "sources": [
+              {
+                "id": "claude-file:fixture",
+                "title": "docs/fixture.md",
+                "type": "document",
+                "description": "",
+                "url": "",
+                "timestamp": "2026-11-28T03:28:36.702375Z",
+                "metadata": {
+                  "extension": ".md",
+                  "relative_path": "docs/fixture.md",
+                  "workspace": "fixture"
+                },
+                "additional_metadata": {
+                  "plugin": "hydradb",
+                  "size_bytes": 47
+                },
+                "app_kind": null,
+                "app_provider": null,
+                "app_external_id": null
+              }
+            ],
+            "graph_context": {
+              "query_paths": [],
+              "chunk_relations": [
+                {
+                  "triplets": [
+                    {
+                      "source": {
+                        "entity_id": "2d2962f6f8f5d86cd8eabd8d3b47569b",
+                        "identifier": null,
+                        "name": "release train",
+                        "namespace": "concepts",
+                        "type": "CONCEPT"
+                      },
+                      "relation": {
+                        "canonical_predicate": "scheduled for",
+                        "chunk_id": "claude-file:fixture_chunk_0000",
+                        "context": "The fixture document states that the release train leaves on Thursdays.",
+                        "raw_predicate": "scheduled for",
+                        "relationship_id": "9b25e3ca1428bf81e89d8635dd546df7",
+                        "source_entity_id": "2d2962f6f8f5d86cd8eabd8d3b47569b",
+                        "target_entity_id": "f4d2ef3613f11904ed6317951ace65d2",
+                        "temporal_details": null,
+                        "timestamp": 1795836520.728686
+                      },
+                      "target": {
+                        "entity_id": "f4d2ef3613f11904ed6317951ace65d2",
+                        "identifier": null,
+                        "name": "thursdays",
+                        "namespace": "concepts",
+                        "type": "CONCEPT"
+                      }
+                    }
+                  ],
+                  "relevancy_score": 0.015320424306714776,
+                  "combined_context": "release train scheduled for thursdays: The fixture document states that the release train leaves on Thursdays.",
+                  "group_id": "p_0",
+                  "source_chunk_ids": [
+                    "claude-file:fixture_chunk_0000"
+                  ]
+                }
+              ],
+              "chunk_id_to_group_ids": {
+                "claude-file:fixture_chunk_0000": [
+                  "p_0"
+                ]
+              }
+            },
+            "additional_graph_context": {},
+            "additional_context": {},
+            "graph": {
+              "paths": [
+                {
+                  "triplets": [
+                    {
+                      "source": {
+                        "entity_id": "2d2962f6f8f5d86cd8eabd8d3b47569b",
+                        "identifier": null,
+                        "name": "release train",
+                        "namespace": "concepts",
+                        "type": "CONCEPT"
+                      },
+                      "relation": {
+                        "canonical_predicate": "scheduled for",
+                        "chunk_id": "claude-file:fixture_chunk_0000",
+                        "context": "The fixture document states that the release train leaves on Thursdays.",
+                        "raw_predicate": "scheduled for",
+                        "relationship_id": "9b25e3ca1428bf81e89d8635dd546df7",
+                        "source_entity_id": "2d2962f6f8f5d86cd8eabd8d3b47569b",
+                        "target_entity_id": "f4d2ef3613f11904ed6317951ace65d2",
+                        "temporal_details": null,
+                        "timestamp": 1795836520.728686
+                      },
+                      "target": {
+                        "entity_id": "f4d2ef3613f11904ed6317951ace65d2",
+                        "identifier": null,
+                        "name": "thursdays",
+                        "namespace": "concepts",
+                        "type": "CONCEPT"
+                      }
+                    }
+                  ],
+                  "relevancy_score": 0.015320424306714776,
+                  "combined_context": "release train scheduled for thursdays: The fixture document states that the release train leaves on Thursdays.",
+                  "chunk_ids": [
+                    "claude-file:fixture_chunk_0000"
+                  ]
+                }
+              ]
+            },
+            "forceful_relations": {
+              "declared": [],
+              "inferred": []
+            },
+            "llm_prompt": "# Instructions\n\nThis is the response markdown for the query: deploy window release train\n\nEach result below has one or both of these parts:\n- **Original content:** text from the original source document.\n- **Enriched content:** extra context added by enrichment on top of the original content, when there is any. It is not part of the source document.\n\n**Found:** 1 result across 1 source · 1 related fact\n\n## Results\n\nThe chunks retrieved for this query, ranked by relevance to it. Cite them by number, e.g. [1].\n\n### 1. docs/fixture.md\n- **Relevance:** 0.76 · **Type:** document\n- **Id:** claude-file:fixture · **Last updated:** 2026-11-28T03:28:36.702375Z\n\n**Original content:**\n{\"acl_revision_captured\":true,\"acl_source_deployment_id\":\"free\",\"acl_admission_id\":\"20ad5aa9dbb8fd1e077bc3fdbdd4ed52\",\"acl_snapshot_signature\":\"b1639a26b01c46d1874ff93442fb54754cf5bd6982266687fba944278b3ca201\",\"acl_snapshot_signature_v3\":\"e7fd57db41cefce37b2fc3adcdefb83021ccdbdcea546dfca0b9342d235355a6\",\"id\":\"claude-file:fixture\",\"tenant_id\":\"e2e-plugin-20261128032819-ihlc\",\"sub_tenant_id\":\"\",\"title\":\"docs/fixture.md\",\"source\":\"claude-code-plugin\",\"description\":\"Workspace context synced from fixture\",\"url\":\"hydradb://workspace/fixture/docs/fixture.md\",\"timestamp\":\"2026-11-28T00:00:00.000Z\",\"content\":{\"text\":\"# Fixture\\nThe release train leaves on Thursdays.\",\"html_base64\":\"\",\"csv_base64\":\"\",\"markdown\":\"\",\"files\":[],\"layout\":[]},\"tenant_metadata\":{\"extension\":\".md\",\"relative_path\":\"docs/fixture.md\",\"workspace\":\"fixture\"},\"document_metadata\":{\"plugin\":\"hydradb\",\"size_bytes\":47},\"meta\":{},\"app_metadata\":{\"extension\":\".md\",\"relative_path\":\"docs/fixture.md\",\"workspace\":\"fixture\"},\"acl\":[]}\n\n## Related facts\n\nFacts from the knowledge graph that connect entities in the results.\n\n- **release train** —scheduled for→ **thursdays** (relevance 0.02)\n  - evidence: \"The fixture document states that the release train leaves on Thursdays.\"\n\n## Sources\n\nThe documents the results above came from, each listed once.\n\n1. **docs/fixture.md** (document, id: claude-file:fixture) — updated 2026-11-28T03:28:36.702375Z\n"
+          },
+          "error": null,
+          "meta": {
+            "request_id": "00db9e22-b44b-49b3-93e7-0289ef6a72a8",
+            "api_version": "2.0.1",
+            "latency_ms": 185.3,
+            "tenant_id": "e2e-plugin-20261128032819-ihlc",
+            "database": "e2e-plugin-20261128032819-ihlc",
+            "sub_tenant_id": "mwbfgeu7tl",
+            "collection": "mwbfgeu7tl",
+            "source_type": "knowledge"
+          }
+        }
+      }
+    },
+    "delete": {
+      "400": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "success": false,
+          "data": null,
+          "error": {
+            "code": "INVALID_INPUT",
+            "message": "ids is required and must contain at least 1 item"
+          },
+          "meta": {
+            "request_id": "691fbf3c-92c2-4678-84f7-54e63dce9cff",
+            "api_version": "2.0.1",
+            "latency_ms": 6.4
+          },
+          "detail": {
+            "error_code": "INVALID_INPUT",
+            "message": "ids is required and must contain at least 1 item",
+            "success": false
+          }
+        }
+      },
+      "401": {
+        "status": 401,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "www-authenticate": "Bearer realm=\"api\""
+        },
+        "body": {
+          "success": false,
+          "data": null,
+          "error": {
+            "code": "UNAUTHORIZED",
+            "message": "malformed API key"
+          },
+          "meta": {
+            "request_id": "8731a7e7-822a-477b-9af6-222c5d075140",
+            "api_version": "2.0.1",
+            "latency_ms": 0.1
+          },
+          "detail": {
+            "error_code": "UNAUTHORIZED",
+            "message": "malformed API key",
+            "success": false
+          }
+        }
+      },
+      "404": {
+        "status": 404,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "success": false,
+          "data": null,
+          "error": {
+            "code": "DATABASE_NOT_FOUND",
+            "message": "Database 'e2e-plugin-20261128032819-ihlc-missing' not found. Use GET /databases to list active databases."
+          },
+          "meta": {
+            "request_id": "1d30f2e2-cc86-4353-b552-d4ec306d77c1",
+            "api_version": "2.0.1",
+            "latency_ms": 10.7
+          },
+          "detail": {
+            "error_code": "DATABASE_NOT_FOUND",
+            "message": "Database 'e2e-plugin-20261128032819-ihlc-missing' not found. Use GET /databases to list active databases.",
+            "success": false
+          }
+        }
+      },
+      "ok": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "success": true,
+          "data": {
+            "success": true,
+            "message": "Successfully deleted 1 memory source(s)",
+            "results": [
+              {
+                "id": "manual-memory:fixture",
+                "deleted": true
+              },
+              {
+                "id": "manual-memory:absent",
+                "deleted": false,
+                "error": "Memory not found or deletion failed"
+              }
+            ],
+            "deleted_count": 1,
+            "user_memory_deleted": 1
+          },
+          "error": null,
+          "meta": {
+            "request_id": "f669331b-482c-4f07-8166-34ae179861a2",
+            "api_version": "2.0.1",
+            "latency_ms": 2167.8,
+            "tenant_id": "e2e-plugin-20261128032819-ihlc",
+            "database": "e2e-plugin-20261128032819-ihlc",
+            "sub_tenant_id": "mwbfgeu7tl",
+            "collection": "mwbfgeu7tl",
+            "source_type": "memory"
+          }
+        }
+      }
+    }
+  }
+}
