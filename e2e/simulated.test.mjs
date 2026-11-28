@@ -430,6 +430,33 @@ describe("every hook and command against good answers", { concurrency: 8 }, () =
     })
   );
 
+  test("recall output marks what the caps cut", async () =>
+    isolated("caps", { HYDRADB_MAX_CONTEXT_CHARS: "1200" }, async ({ sim, sb }) => {
+      const stored = Array.from({ length: 40 }, (_, i) => `Step ${i + 1} of the ledger cutover was verified.`).join(" ");
+      const [recorded] = FIXTURES.families.query.ok_memory.body.data.chunks;
+      const chunks = [1, 2, 3].map((n) => ({ ...recorded, id: `memory-${n}`, chunk_uuid: `memory-${n}_chunk`, chunk_content: stored, extra_context_ids: null }));
+      sim.setQueryChunks("memory", chunks);
+      const marker = (text) => /^([\s\S]*) \[truncated: (\d+) more characters; source (\S+)\]$/.exec(text);
+
+      const [first] = parseStdoutJson((await sb.run(["query", "--json", "ledger cutover"])).stdout).memory.chunks;
+      const cut = marker(first.text);
+      assert.ok(cut, `query --json cut the chunk without saying so: ${first.text.slice(-80)}`);
+      assert.ok(first.text.length <= 1200 && stored.startsWith(cut[1]));
+      assert.equal(cut[1].length + Number(cut[2]), stored.length);
+      assert.equal(first.textLength, stored.length);
+      assert.equal(cut[3], "memory-1");
+
+      const hook = await runHook(sb, "user-prompt-submit", hookInput.userPromptSubmit(sb, "c1", "How was the ledger cutover verified?"));
+      assertHookContract("user-prompt-submit", hook);
+      const context = parseStdoutJson(hook.stdout).hookSpecificOutput.additionalContext;
+      assert.ok(context.length <= 1200, `block is ${context.length} characters`);
+      const chunkCut = /\[truncated: (\d+) more characters; source memory-1\]/.exec(context);
+      assert.ok(chunkCut, "the 700 character chunk cap cut the note and the block does not say so");
+      // Chunk 2 is cut by the block cap and chunk 3 never starts.
+      assert.match(context, /\nChunk 2\n[\s\S]* \[truncated: \d+ more characters, 1 more result not shown; query HydraDB for the rest\]\n<\/hydradb-context>$/);
+    })
+  );
+
   test("Stop with stop_hook_active sends nothing", async () =>
     isolated("guard", { HYDRADB_CAPTURE_MODE: "both" }, async ({ sim, sb, reset }) => {
       await runHook(sb, "user-prompt-submit", hookInput.userPromptSubmit(sb, "g1", "What is the rollback plan for this release?"), { env: { HYDRADB_AUTO_RECALL: "false" } });
