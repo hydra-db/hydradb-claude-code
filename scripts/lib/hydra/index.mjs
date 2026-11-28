@@ -45,12 +45,33 @@ function coerceBody(body) {
   }
 }
 
+// The SDK aborts a request that outlives timeoutInSeconds with this reason and
+// raises it as a plain HydraDBError whose cause is the string, not as a
+// HydraDBTimeoutError.
+const SDK_TIMEOUT_REASON = "timeout";
+
+// A transport failure has no status or body; its cause chain says what happened
+// (undici: "fetch failed" -> "other side closed" with code UND_ERR_SOCKET).
+function describeCauses(error) {
+  const parts = [];
+  for (let cause = error; cause instanceof Error; cause = cause.cause) {
+    const text = cause.code ? `${cause.message} (${cause.code})` : cause.message;
+    if (text && !parts.includes(text)) {
+      parts.push(text);
+    }
+  }
+  return parts.join(": ");
+}
+
 function translateError(error, label, timeoutMs) {
   if (error instanceof HydraWrapperError) {
     return error;
   }
-  if (error instanceof HydraDBTimeoutError) {
+  if (error instanceof HydraDBTimeoutError || (error instanceof HydraDBError && error.cause === SDK_TIMEOUT_REASON)) {
     return new HydraWrapperError(`${label} timed out after ${timeoutMs}ms`);
+  }
+  if (error instanceof HydraDBError && error.statusCode == null && error.body == null) {
+    return new HydraWrapperError(redactSecrets(`${label} failed: ${describeCauses(error) || "no response"}`));
   }
   if (error instanceof HydraDBError) {
     const status = error.statusCode != null ? ` with ${error.statusCode}` : "";

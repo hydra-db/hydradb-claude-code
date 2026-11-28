@@ -295,9 +295,6 @@ function serverMessage(family, resultName) {
 
 /** The finding a cell is known to expose, or null when the plugin handles it correctly. */
 function knownIssue(driver, resultName) {
-  if (["reset", "timeout"].includes(resultName) && driver.id !== "hook.stop") {
-    return "F-plugin-3";
-  }
   if (["non_json", "empty_object"].includes(resultName)) {
     return "F-plugin-4";
   }
