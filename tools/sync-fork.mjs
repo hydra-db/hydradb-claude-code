@@ -1263,10 +1263,13 @@ process.stdout.write(`${args.host}: synced ${args.step} into ${args.fork} from $
 //|       return runPluginProcess(args, { cwd: workspace, env: sandbox.env(env), stdin, timeoutMs, entry: HOST.commands });
 //|     },
 //|
-//|     /** Run the engine through scripts/run-plugin.sh, the way the host's hooks do; `root` is another install of the plugin. */
-//|     runHook(args, { stdin = "", env = {}, timeoutMs, cwd = workspace, root } = {}) {
+//|     /**
+//|      * Run the engine through scripts/run-plugin.sh, the way the host's hooks do, or with entry
+//|      * `shell` a hook's own command line; `root` is another install of the plugin.
+//|      */
+//|     runHook(args, { stdin = "", env = {}, timeoutMs, cwd = workspace, root, entry = "runner" } = {}) {
 //|       const rootEnv = root ? Object.fromEntries(HOST.env.root.map((name) => [name, root])) : {};
-//|       return runPluginProcess(args, { cwd, env: sandbox.env({ ...rootEnv, ...env }), stdin, timeoutMs, entry: "runner", root });
+//|       return runPluginProcess(args, { cwd, env: sandbox.env({ ...rootEnv, ...env }), stdin, timeoutMs, entry, root });
 //|     },
 //|
 //|     /** The plugin copied into its own install directory, for a host that runs hooks from there. */
@@ -1343,12 +1346,16 @@ process.stdout.write(`${args.host}: synced ${args.step} into ${args.fork} from $
 //|
 //| /**
 //|  * Run a registered hook the way the host runs it: the stdin the host sends for its event, from
-//|  * the working directory the host runs it in. `data` holds the turn: prompt, reply, filePath, content.
+//|  * the working directory the host runs it in. A host that names the plugin's install directory in
+//|  * a variable runs the hook's own command line, so a command that cannot reach the runner from
+//|  * that directory fails here as it does there. `data` holds the turn: prompt, reply, filePath, content.
 //|  */
 //| export async function runHostHook(sandbox, hook, sessionId, data) {
-//|   const input = TURN[HOST.payloads][hook.event](sandbox, sessionId, data);
-//|   const root = HOST.hookCwd[hook.event] === "plugin" ? await sandbox.install() : undefined;
-//|   return { hook: hook.key, ...(await runHook(sandbox, hook.subcommand, input, { cwd: root || sandbox.workspace, root })) };
+//|   const stdin = JSON.stringify(TURN[HOST.payloads][hook.event](sandbox, sessionId, data));
+//|   const fromPlugin = HOST.hookCwd[hook.event] === "plugin";
+//|   const root = fromPlugin || HOST.env.root.length ? await sandbox.install() : undefined;
+//|   const [args, entry] = HOST.env.root.length ? [[hook.command], "shell"] : [[hook.subcommand], "runner"];
+//|   return { hook: hook.key, ...(await sandbox.runHook(args, { stdin, cwd: fromPlugin ? root : sandbox.workspace, root, entry })) };
 //| }
 //@ end
 
@@ -1374,6 +1381,19 @@ process.stdout.write(`${args.host}: synced ${args.step} into ${args.fork} from $
 //|   for (const [event, entries] of Object.entries(config.hooks || {})) {
 //|     for (const entry of entries) {
 //|       for (const hook of HOST.hooks.style === "flat" ? [{ ...entry, async: HOST.hooks.async.includes(event) }] : entry.hooks || []) {
+//@ end
+
+//@ edit suite e2e/lib/surface.mjs
+//# The host flow runs a hook's own command line.
+//@ find
+//|           event,
+//|           subcommand,
+//|           matcher: entry.matcher || "",
+//@ replace
+//|           event,
+//|           subcommand,
+//|           command: hook.command || "",
+//|           matcher: entry.matcher || "",
 //@ end
 
 //@ edit suite e2e/lib/surface.mjs
@@ -2135,7 +2155,7 @@ process.stdout.write(`${args.host}: synced ${args.step} into ${args.fork} from $
 //@ find
 //|   const [command, prefix] = entry === "node" ? [process.execPath, [ENGINE]] : ["bash", [runner]];
 //@ replace
-//|   const [command, prefix] = { node: [process.execPath, [ENGINE]], driver: [process.execPath, [DRIVER]] }[entry] || ["bash", [runner]];
+//|   const [command, prefix] = { node: [process.execPath, [ENGINE]], driver: [process.execPath, [DRIVER]], shell: ["bash", ["-c"]] }[entry] || ["bash", [runner]];
 //@ end
 
 //@ edit suite e2e/lib/sandbox.mjs
@@ -2214,7 +2234,7 @@ process.stdout.write(`${args.host}: synced ${args.step} into ${args.fork} from $
 //| scenario("capture.host_flow", { finding: HOST.known["capture.host_flow"] }, async () => {
 //@ replace
 //| hostFlowScenario("capture.host_flow", "stop", { covers: HOST.adapter ? HOST.adapter.turn.map(adapterKey) : [] }, async () => {
-//|   for (const step of seed.runs.hostFlow) assert.ok(!step.error, `${step.hook} threw: ${step.error}`);
+//|   for (const step of seed.runs.hostFlow) assert.ok(!step.error && !step.code, `${step.hook} failed: ${step.error || `exit ${step.code}: ${step.stderr.slice(0, 200)}`}`);
 //@ end
 
 //@ edit suite e2e/live.test.mjs
