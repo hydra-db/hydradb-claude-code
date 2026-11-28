@@ -90,6 +90,7 @@ function assertNoKey(result) {
  * output and is not compared.
  */
 function assertRecalledWhole(json, id, text) {
+  assert.ok(id, "the source was never stored");
   const chunk = [...json.memory.chunks, ...json.knowledge.chunks].find((entry) => entry.sourceId === id);
   assert.ok(chunk, `recall did not return ${id}: ${describeChunks(json)}`);
   const rest = chunk.text.startsWith(text) ? chunk.text.slice(text.length) : null;
@@ -175,6 +176,8 @@ async function seedEverything(database) {
 
   const memoryTitles = [NOTE_TITLE, `Claude Code session ${SESSION_ID}`, "CLAUDE.md"];
   const knowledgeTitles = ["CLAUDE.md", "docs/guide.md", "notes/gone.md", "docs/new.md"];
+  // A seed step the API refused leaves its source missing; the scenario that reads it fails
+  // with that step's own error, so a short listing is not a seeding failure.
   const ids = seed.ids;
   await poll("seeded sources to be listed", async () => {
     const memories = await api.listSources(database, "memory");
@@ -186,10 +189,10 @@ async function seedEverything(database) {
     ids.knowledge = Object.fromEntries(knowledge.filter((item) => knowledgeTitles.includes(item.title)).map((item) => [item.title, item.id]));
     const seenMemoryTitles = new Set(memories.map((item) => item.title));
     return ids.notes.length === 4 && ids.session && ids.turn && ids.memoryDoc && memoryTitles.every((title) => seenMemoryTitles.has(title)) && Object.keys(ids.knowledge).length === 4;
-  }, { timeoutMs: 120000 });
+  }, { timeoutMs: 90000 }).catch(() => {});
 
-  const all = [...ids.notes, ids.session, ids.turn, ids.memoryDoc, ...Object.values(ids.knowledge)];
-  ids.statuses = await poll("every seeded source to finish indexing", async () => {
+  const all = [...ids.notes, ids.session, ids.turn, ids.memoryDoc, ...Object.values(ids.knowledge)].filter(Boolean);
+  ids.statuses = all.length === 0 ? {} : await poll("every seeded source to finish indexing", async () => {
     const statuses = await api.sourceStatuses(database, all);
     const terminal = all.every((id) => ["completed", "errored", "failed"].includes(statuses[id]?.indexing_status));
     return terminal ? statuses : null;
@@ -237,6 +240,8 @@ after(async () => {
 skipScenario("database.lifecycle", "the plugin has no database command; the harness creates and deletes the run's database over HTTP");
 
 scenario("status.terminal", {}, () => {
+  const expected = 4 + 3 + 4;
+  assert.equal(Object.keys(seed.ids.statuses).length, expected, `only ${Object.keys(seed.ids.statuses).length} of ${expected} seeded sources were stored`);
   for (const [id, status] of Object.entries(seed.ids.statuses)) {
     assert.equal(status.indexing_status, "completed", `${id}: ${status.indexing_status} ${status.error_message}`);
   }
@@ -325,17 +330,18 @@ scenario("recall.inject", { covers: ["hook:UserPromptSubmit:user-prompt-submit"]
   assert.match(context, /^<hydradb-context>/);
   assert.ok(context.includes(`Source: ${NOTE_TITLE}\n${TEXT.note}\n`), "the injected context does not carry the stored note whole");
   assert.ok(context.length <= 7000);
-  seed.runs.recallContext = context;
 });
 
 scenario("last_recall.output", { covers: ["cmd:last-recall"] }, async () => {
   const { notes } = seed.sandboxes;
+  const hook = await runHook(notes, "user-prompt-submit", hookInput.userPromptSubmit(notes, `${SESSION_ID}-l`, `Which convention covers ${token("std")}?`));
+  const emitted = parseStdoutJson(hook.stdout).hookSpecificOutput.additionalContext;
   const json = parseStdoutJson((await notes.run(["last-recall", "--json"])).stdout);
-  assert.equal(json.sessionId, `${SESSION_ID}-r`);
+  assert.equal(json.sessionId, `${SESSION_ID}-l`);
   assert.equal(json.emitted, true);
   assert.ok(json.memoryCount >= 1);
   assert.deepEqual(json.errors, []);
-  assert.equal(json.additionalContext, seed.runs.recallContext);
+  assert.equal(json.additionalContext, emitted, "last-recall does not show what the hook injected");
   const text = (await notes.run(["last-recall"])).stdout;
   assert.match(text, /^emitted: true$/m);
   assert.match(text, /^errors: none$/m);
