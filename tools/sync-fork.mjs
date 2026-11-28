@@ -79,6 +79,9 @@ const HOSTS = {
     suite: {
       // Muse sets no plugin variables: its hooks run ./scripts/run-plugin.sh from the project and
       // its skills run ${CLAUDE_PLUGIN_ROOT:-.}/scripts/plugin.mjs, so the engine keeps its data there.
+      // Its events include SessionStart, UserPromptSubmit, PostToolUse and Stop
+      // (https://dev.meta.ai/docs/muse-code/extending#hooks), and it runs Claude plugins' hooks
+      // (https://dev.meta.ai/docs/muse-code/changelog), so it is held to Claude Code's stdin.
       hooks: { file: ".muse/hooks.json", style: "nested" },
       env: { root: [], data: [] },
       output: "nested",
@@ -86,8 +89,7 @@ const HOSTS = {
       payloads: "claude",
       hookCwd: {},
       check: "scripts/check-runner.mjs",
-      adapter: null,
-      known: { "capture.host_flow": "F-forks-1" }
+      adapter: null
     }
   },
   cursor: {
