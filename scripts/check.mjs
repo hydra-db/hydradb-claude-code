@@ -387,9 +387,18 @@ const conformanceResult = await runConformance();
 const httpResult = await runHttpTests();
 const goldenResult = await runGoldenTests(root);
 
+// ── Simulated e2e tier (e2e/README.md): every hook and command against a local API ─
+// The simulated tier itself runs this file to prove it stays offline, and sets
+// HYDRADB_E2E_NESTED_CHECK so that run does not start the tier again.
+if (!process.env.HYDRADB_E2E_NESTED_CHECK) {
+  execFileSync(process.execPath, ["--test", path.join(root, "e2e/simulated.test.mjs")], {
+    stdio: "inherit"
+  });
+}
+
 process.stdout.write(
   `Validated ${scriptFiles.length} core scripts, ${jsonFiles.length} JSON files, recall normalization, ` +
     `hook output, last-recall state, config defaults, the vendored SDK bundle (drift + bare-node load), ` +
     `${conformanceResult.ran} conformance vectors, ${httpResult.tests} HTTP-level wire tests, and ` +
-    `${goldenResult.golden} golden --json shapes.\n`
+    `${goldenResult.golden} golden --json shapes, and the simulated e2e tier.\n`
 );

@@ -39,6 +39,8 @@
   },
   "scripts": {
     "check": "node scripts/check.mjs",
+    "test:e2e": "node --test e2e/live.test.mjs",
+    "e2e:record": "node e2e/record.mjs",
     "build:vendor": "node scripts/build-vendor.mjs",
     "pack:dry-run": "npm pack --dry-run"
   },
