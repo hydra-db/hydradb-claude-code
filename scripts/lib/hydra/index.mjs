@@ -123,6 +123,21 @@ function isEnvelopeSuccessFalse(value) {
   return Boolean(value && typeof value === "object" && "success" in value && value.success === false);
 }
 
+// A 200 is a HydraDB result only when it carries the field its route answers
+// with: the server always sends `chunks` for /query and `results` for ingest and
+// delete. `{}`, a proxy's HTML page, and the SDK's own descriptor for a non-JSON
+// 200 ({ok:false,error:{reason:"non-json",raw_body}}, which it returns as the
+// body instead of throwing) are not, and reading them as an empty success would
+// lose a write or report an outage as an empty database.
+function requireResult(label, data, isResult) {
+  if (data && typeof data === "object" && isResult(data)) {
+    return data;
+  }
+  throw new HydraWrapperError(
+    redactSecrets(`${label} returned a response that is not a HydraDB result: ${coerceBody(data).slice(0, 300)}`)
+  );
+}
+
 // Deletion is inherently PER ID: a batched delete can return a mix of deleted
 // and not-deleted items, so a whole-batch success/no-op question is the wrong
 // shape. Given the requested ids and the (seam-normalized) delete response,
@@ -176,19 +191,10 @@ function classifyDeletion(requestedIds, envelope, data) {
     return none;
   }
   // No per-item detail: fall back to the integer counts, all-or-none. A count
-  // that covers every requested id (or the absence of any negative signal on an
-  // otherwise-successful response) confirms all; a zero or partial count that
+  // that covers every requested id confirms all; a zero or partial count that
   // cannot be attributed to specific ids confirms none (retain + retry).
-  const count =
-    data.deleted_count !== undefined
-      ? Number(data.deleted_count)
-      : data.user_memory_deleted !== undefined
-        ? Number(data.user_memory_deleted)
-        : undefined;
-  if (count === undefined || count >= requestedIds.length) {
-    return all;
-  }
-  return none;
+  const count = Number(data.deleted_count ?? data.user_memory_deleted);
+  return count >= requestedIds.length ? all : none;
 }
 
 /**
@@ -203,17 +209,9 @@ export function classifyIngestion(requestedIds, data = {}) {
     return { acceptedIds: [], failedIds: [] };
   }
   const results = Array.isArray(data.results) ? data.results : [];
-  // With no per-item results, fall back to the envelope: accept the batch only
-  // when nothing signals failure, otherwise retry all of it.
-  if (!results.length) {
-    const envelopeOk = data.success !== false && Number(data.failed_count ?? 0) === 0;
-    return envelopeOk
-      ? { acceptedIds: ids, failedIds: [] }
-      : { acceptedIds: [], failedIds: ids };
-  }
-  // With per-item results, accept an id only when a result confirms it without a
-  // failure signal; an id missing from the results is unconfirmed and stays
-  // failed for retry rather than being counted as stored.
+  // Accept an id only when a result confirms it without a failure signal; an id
+  // missing from the results (all of them, for an empty list) is unconfirmed and
+  // stays failed for retry rather than being counted as stored.
   const confirmed = new Set(
     results
       .filter((r) => r && r.id != null && !(r.status === "failed" || r.error || r.error_code))
@@ -298,8 +296,10 @@ export function createHydraWrapper({
         ...(args.recencyBias != null ? { recencyBias: args.recencyBias } : {}),
         ...(args.graphContext != null ? { graphContext: args.graphContext } : {})
       };
-      return unwrapAndNormalize(
-        await call("/query", timeoutMs, () => client.query(request, requestOptions(timeoutMs)))
+      return requireResult(
+        "/query",
+        unwrapAndNormalize(await call("/query", timeoutMs, () => client.query(request, requestOptions(timeoutMs)))),
+        (data) => Array.isArray(data.chunks) || data.chunks === null
       );
     },
 
@@ -322,8 +322,12 @@ export function createHydraWrapper({
         ...(args.documents != null ? { documents: args.documents } : {}),
         ...(args.upsert != null ? { upsert: String(args.upsert) } : {})
       };
-      return unwrapAndNormalize(
-        await call("/context/ingest", timeoutMs, () => client.context.ingest(request, requestOptions(timeoutMs)))
+      return requireResult(
+        "/context/ingest",
+        unwrapAndNormalize(
+          await call("/context/ingest", timeoutMs, () => client.context.ingest(request, requestOptions(timeoutMs)))
+        ),
+        (data) => "results" in data
       );
     },
 
@@ -378,7 +382,11 @@ export function createHydraWrapper({
       const envelope = await call("/context (delete)", timeoutMs, () =>
         client.context.delete(request, requestOptions(timeoutMs))
       );
-      const data = unwrapAndNormalize(envelope) ?? {};
+      const data = requireResult(
+        "/context (delete)",
+        unwrapAndNormalize(envelope),
+        (data) => Array.isArray(data.results) || data.deleted_count !== undefined || data.user_memory_deleted !== undefined
+      );
       const { deletedIds, failedIds } = classifyDeletion(requestedIds, envelope, data);
       return { deletedIds, failedIds, data };
     }

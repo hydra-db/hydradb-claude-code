@@ -291,6 +291,14 @@ function assertIngestAccepted(result, label) {
   }
 }
 
+// The async sync hooks report a sync that left files unstored on stderr with a
+// non-zero exit, as they do when a request throws. Async hooks never block.
+function assertSyncComplete(summary) {
+  if (summary.errors.length) {
+    throw new Error(`workspace sync incomplete: ${summary.errors.join(" | ")}`);
+  }
+}
+
 async function autoCaptureTurn({ client, configResult, sessionId, userPrompt, assistantText, sourceId }) {
   const result = await client.addConversationMemory(userPrompt, assistantText, {
     userName: configResult.config.userName || undefined,
@@ -426,6 +434,7 @@ async function handleSessionSyncHook() {
     state
   });
   await writeState(dataDir, state, { removedFilePaths: removedPaths(syncSummary) });
+  assertSyncComplete(syncSummary);
 }
 
 async function handleUserPromptSubmit() {
@@ -648,7 +657,7 @@ async function handlePostToolUse() {
     return;
   }
 
-  await syncWorkspace({
+  const syncSummary = await syncWorkspace({
     client,
     config: configResult.config,
     projectRoot: configResult.projectRoot,
@@ -658,6 +667,7 @@ async function handlePostToolUse() {
   });
 
   await writeState(dataDir, state);
+  assertSyncComplete(syncSummary);
 }
 
 function usage() {

@@ -9,7 +9,6 @@ import { describe, test } from "node:test";
 
 import { ingestBodyViolations } from "./lib/accepted.mjs";
 import { HARNESS_HEADER } from "./lib/api.mjs";
-import { expectCorrect } from "./lib/known.mjs";
 import { createSandbox, hookInput, parseStdoutJson, PLUGIN_ROOT, runHook } from "./lib/sandbox.mjs";
 import { coverageGaps, registeredHooks } from "./lib/surface.mjs";
 import { FAMILIES, FIXTURES, RESULTS, startSimulator } from "./simulator.mjs";
@@ -293,22 +292,11 @@ function serverMessage(family, resultName) {
   return result.recorded ? FIXTURES.families[family][resultName].body.error.message : result.message;
 }
 
-/** The finding a cell is known to expose, or null when the plugin handles it correctly. */
-function knownIssue(driver, resultName) {
-  if (["non_json", "empty_object"].includes(resultName)) {
-    return "F-plugin-4";
-  }
-  if (resultName === "empty_list" && driver.family === "ingest") {
-    return "F-plugin-4";
-  }
-  return null;
-}
-
 describe("route family x simulated result", { concurrency: 8 }, () => {
   for (const driver of DRIVERS) {
     for (const resultName of Object.keys(RESULTS)) {
       const isEmptyRead = resultName === "empty_list" && driver.family === "query";
-      test(`${driver.family}.${resultName} via ${driver.id}`, async (t) =>
+      test(`${driver.family}.${resultName} via ${driver.id}`, async () =>
         isolated(driver.id.replace(/\W/g, "-"), driver.env, async ({ sim, sb, reset }) => {
           await driver.setup?.(sb);
           reset();
@@ -326,12 +314,10 @@ describe("route family x simulated result", { concurrency: 8 }, () => {
             assert.ok(requests.length <= 3, `${requests.length} ${driver.family} requests for one call`);
           }
 
-          await expectCorrect(t, knownIssue(driver, resultName), () => {
-            if (isEmptyRead) {
-              assert.equal(outcome.failure, "", "an empty result is not an error");
-              assert.equal(outcome.found, 0, "an empty result must say nothing was found");
-              return;
-            }
+          if (isEmptyRead) {
+            assert.equal(outcome.failure, "", "an empty result is not an error");
+            assert.equal(outcome.found, 0, "an empty result must say nothing was found");
+          } else {
             assert.ok(outcome.failure, "the failure was not reported");
             assert.ok(!outcome.stored, "the surface went on as if the write had succeeded");
             const status = RESULTS[resultName].status;
@@ -344,9 +330,9 @@ describe("route family x simulated result", { concurrency: 8 }, () => {
             if (["reset", "timeout"].includes(resultName) && driver.id !== "hook.stop") {
               assert.match(outcome.failure, TRANSPORT, `the report gives no cause: "${outcome.failure.trim()}"`);
             }
-          });
+          }
 
-          if (driver.afterFailure && !isEmptyRead && !knownIssue(driver, resultName)) {
+          if (driver.afterFailure && !isEmptyRead) {
             await driver.afterFailure(sb, sim, reset);
           }
           driver.covers.forEach((key) => covered.add(key));
