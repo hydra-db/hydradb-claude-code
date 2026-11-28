@@ -270,7 +270,7 @@ scenario("alias.remember", { covers: ["alias:remember"] }, () => {
   assert.ok(seed.ids.noteByText[TEXT.remember], "the remembered note is not stored with its exact text");
 });
 
-scenario("ingest.memory.note_json_flag", { finding: "F-plugin-1" }, () => {
+scenario("ingest.memory.note_json_flag", {}, () => {
   const stored = Object.keys(seed.ids.noteByText).find((text) => text.includes(token("own")));
   assert.equal(stored, TEXT.noteJson, "the stored note is not the text the user gave");
   assert.ok(parseStdoutJson(seed.runs.noteJson.stdout), "--json printed no JSON");
@@ -347,12 +347,25 @@ scenario("last_recall.output", { covers: ["cmd:last-recall"] }, async () => {
   assert.match(text, /^errors: none$/m);
 });
 
-scenario("query.long_text", { finding: "F-plugin-5" }, async () => {
+// Recall caps each chunk at 1200 characters. A cut chunk keeps a prefix of the stored text
+// and ends with a marker that counts what was left out and names the source to fetch.
+scenario("query.long_text", {}, async () => {
+  const id = seed.ids.noteByText[TEXT.long];
+  assert.ok(id, "the long note was never stored");
   const payload = parseStdoutJson((await seed.sandboxes.notes.run(["query", "--json", `ledger cutover incident review ${token("inc")}`])).stdout);
-  assertRecalledWhole(payload, seed.ids.noteByText[TEXT.long], TEXT.long);
+  const chunk = payload.memory.chunks.find((entry) => entry.sourceId === id);
+  assert.ok(chunk, `recall did not return ${id}: ${describeChunks(payload)}`);
+  const cut = /^([\s\S]*) \[truncated: (\d+) more characters; source (\S+)\]$/.exec(chunk.text);
+  assert.ok(cut, `the cut chunk carries no truncation marker: ${JSON.stringify(chunk.text.slice(-120))}`);
+  const [, kept, omitted, source] = cut;
+  assert.ok(chunk.text.length <= 1200, `the chunk is ${chunk.text.length} characters`);
+  assert.ok(TEXT.long.startsWith(kept), "the kept part is not a prefix of the stored text");
+  assert.equal(source, id);
+  assert.equal(kept.length + Number(omitted), chunk.textLength, "the marker miscounts what was left out");
+  assert.ok(chunk.textLength >= TEXT.long.length);
 });
 
-scenario("recall.caps.chunk", { finding: "F-plugin-5" }, async () => {
+scenario("recall.caps.chunk", {}, async () => {
   const { notes } = seed.sandboxes;
   const result = await runHook(notes, "user-prompt-submit", hookInput.userPromptSubmit(notes, `${SESSION_ID}-c`, `Summarise the ledger cutover incident review ${token("inc")}`));
   assertHookContract("user-prompt-submit", result);
@@ -364,7 +377,7 @@ scenario("recall.caps.chunk", { finding: "F-plugin-5" }, async () => {
   );
 });
 
-scenario("recall.caps.block", { finding: "F-plugin-5" }, async () => {
+scenario("recall.caps.block", {}, async () => {
   const { notes } = seed.sandboxes;
   const result = await runHook(
     notes,

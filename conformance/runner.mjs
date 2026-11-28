@@ -38,7 +38,8 @@ const PATH_TO_METHOD = {
 // A minimal ok Response the SDK's fetcher can consume; we only assert on the
 // request, so the body just has to unwrap cleanly.
 function fakeResponse() {
-  const payload = JSON.stringify({ data: {}, success: true, meta: {} });
+  // The fields every route the vectors reach answers with; the vectors assert only the request.
+  const payload = JSON.stringify({ data: { chunks: [], results: [] }, success: true, meta: {} });
   return {
     ok: true,
     status: 200,

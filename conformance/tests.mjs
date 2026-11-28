@@ -60,7 +60,7 @@ function capturingFetch(sink, responder) {
       bodyString
     };
     sink.push(record);
-    return fakeResponse(responder ? responder(record) : { data: {}, success: true });
+    return fakeResponse(responder ? responder(record) : { data: { chunks: [], results: [] }, success: true });
   };
 }
 
@@ -202,7 +202,6 @@ export async function runHttpTests() {
         ["a", "b"],
         []
       ],
-      ["minimal success (no counts/results)", { success: true, data: {} }, ["a"], ["a"], []],
       // An id the server has already removed reports deleted:false with a
       // not-found error, under a success:false batch rollup. The postcondition
       // ("id no longer stored") holds, so it is confirmed, not retried — without
@@ -248,6 +247,12 @@ export async function runHttpTests() {
       assert.deepEqual(res.deletedIds, expDeleted, `deletedIds for "${label}"`);
       assert.deepEqual(res.failedIds, expFailed, `failedIds for "${label}"`);
     }
+    // A 200 with neither results nor a count confirms nothing and is not a HydraDB
+    // result (a gateway page, or `{}`), so the delete fails instead of dropping ids.
+    await assert.rejects(
+      wrap({ success: true, data: {} }).context.delete({ ids: ["a"], kind: "knowledge" }),
+      /\/context \(delete\) returned a response that is not a HydraDB result/
+    );
   }
 
   // 8) End-to-end PER-ID reconciliation. Two tracked knowledge files map to two
@@ -334,10 +339,11 @@ export async function runHttpTests() {
   // 10) Ingest classification requires an affirmative per-item confirmation. An
   //     id missing from the results, or one explicitly failed, is unconfirmed and
   //     stays failed for retry; only a confirmed id is counted as stored. With no
-  //     results at all, the envelope decides the whole batch.
+  //     results at all, nothing is confirmed, whatever the envelope says.
   {
     const cases = [
-      ["no results, clean envelope", { success: true }, ["a", "b"], ["a", "b"], []],
+      ["no results, clean envelope", { success: true }, ["a", "b"], [], ["a", "b"]],
+      ["empty results, zero success_count", { success: true, results: [], success_count: 0 }, ["a"], [], ["a"]],
       ["no results, failed_count", { success: true, failed_count: 1 }, ["a"], [], ["a"]],
       ["no results, success:false", { success: false }, ["a"], [], ["a"]],
       [

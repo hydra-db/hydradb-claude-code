@@ -291,6 +291,14 @@ function assertIngestAccepted(result, label) {
   }
 }
 
+// The async sync hooks report a sync that left files unstored on stderr with a
+// non-zero exit, as they do when a request throws. Async hooks never block.
+function assertSyncComplete(summary) {
+  if (summary.errors.length) {
+    throw new Error(`workspace sync incomplete: ${summary.errors.join(" | ")}`);
+  }
+}
+
 async function autoCaptureTurn({ client, configResult, sessionId, userPrompt, assistantText, sourceId }) {
   const result = await client.addConversationMemory(userPrompt, assistantText, {
     userName: configResult.config.userName || undefined,
@@ -426,6 +434,7 @@ async function handleSessionSyncHook() {
     state
   });
   await writeState(dataDir, state, { removedFilePaths: removedPaths(syncSummary) });
+  assertSyncComplete(syncSummary);
 }
 
 async function handleUserPromptSubmit() {
@@ -648,7 +657,7 @@ async function handlePostToolUse() {
     return;
   }
 
-  await syncWorkspace({
+  const syncSummary = await syncWorkspace({
     client,
     config: configResult.config,
     projectRoot: configResult.projectRoot,
@@ -658,6 +667,7 @@ async function handlePostToolUse() {
   });
 
   await writeState(dataDir, state);
+  assertSyncComplete(syncSummary);
 }
 
 function usage() {
@@ -766,7 +776,8 @@ async function handleLastRecall(args) {
 }
 
 async function handleRemember(args) {
-  const text = args.join(" ").trim();
+  const jsonMode = args.includes("--json");
+  const text = args.filter((arg) => arg !== "--json").join(" ").trim();
   if (!text) {
     throw new Error("remember requires text");
   }
@@ -781,6 +792,7 @@ async function handleRemember(args) {
     throw new Error("remember content was empty after redaction");
   }
 
+  const sourceId = `manual-memory:${Date.now()}`;
   const remembered = await runtime.client.addTextMemory(sanitizedText, {
     infer: true,
     isMarkdown: /[#*_`>-]/.test(sanitizedText),
@@ -789,9 +801,14 @@ async function handleRemember(args) {
     customInstructions:
       runtime.configResult.config.memoryCustomInstructions ||
       DEFAULT_MEMORY_CAPTURE_INSTRUCTIONS,
-    sourceId: `manual-memory:${Date.now()}`
+    sourceId
   });
   assertIngestAccepted(remembered, "remember");
+
+  if (jsonMode) {
+    emitJson({ sourceId, redacted: wasRedacted(text, sanitizedText) });
+    return;
+  }
 
   process.stdout.write(
     wasRedacted(text, sanitizedText)
@@ -967,7 +984,7 @@ async function handleIngest(args) {
   }
   const noteIndex = args.indexOf("--note");
   if (noteIndex !== -1) {
-    await handleRemember(args.slice(noteIndex + 1));
+    await handleRemember([...args.slice(0, noteIndex), ...args.slice(noteIndex + 1)]);
     return;
   }
   await handleSyncWorkspace(args);

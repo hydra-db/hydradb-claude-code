@@ -47,6 +47,33 @@ export function truncateText(text, maxLength) {
   return `${normalized.slice(0, Math.max(0, maxLength - 3)).trimEnd()}...`;
 }
 
+/**
+ * Cut `text` to at most `maxLength` characters, marker included, and say what was cut. A bare
+ * "..." reads the same as the author's own ellipsis, so a reader could not tell it must query
+ * for the rest.
+ * @param describe (omitted: string, kept: string) => string - the marker for the cut
+ */
+export function truncateMarked(text, maxLength, describe) {
+  const normalized = normalizeText(text).trim();
+  if (!maxLength || normalized.length <= maxLength) {
+    return normalized;
+  }
+  let keep = maxLength;
+  for (;;) {
+    const kept = normalized.slice(0, Math.max(0, keep)).trimEnd();
+    const marked = `${kept} ${describe(normalized.slice(kept.length), kept)}`;
+    if (marked.length <= maxLength || keep <= 0) {
+      return marked;
+    }
+    keep -= marked.length - maxLength;
+  }
+}
+
+/** The marker for a chunk cut short: how much of the stored text is left out, and where. */
+export function chunkCutMarker(storedLength, keptLength, sourceId) {
+  return `[truncated: ${storedLength - keptLength} more characters${sourceId ? `; source ${sourceId}` : ""}]`;
+}
+
 export function redactSecrets(text) {
   let redacted = normalizeText(text);
 

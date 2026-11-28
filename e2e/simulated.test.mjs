@@ -9,7 +9,6 @@ import { describe, test } from "node:test";
 
 import { ingestBodyViolations } from "./lib/accepted.mjs";
 import { HARNESS_HEADER } from "./lib/api.mjs";
-import { expectCorrect } from "./lib/known.mjs";
 import { createSandbox, hookInput, parseStdoutJson, PLUGIN_ROOT, runHook } from "./lib/sandbox.mjs";
 import { coverageGaps, registeredHooks } from "./lib/surface.mjs";
 import { FAMILIES, FIXTURES, RESULTS, startSimulator } from "./simulator.mjs";
@@ -293,25 +292,11 @@ function serverMessage(family, resultName) {
   return result.recorded ? FIXTURES.families[family][resultName].body.error.message : result.message;
 }
 
-/** The finding a cell is known to expose, or null when the plugin handles it correctly. */
-function knownIssue(driver, resultName) {
-  if (["reset", "timeout"].includes(resultName) && driver.id !== "hook.stop") {
-    return "F-plugin-3";
-  }
-  if (["non_json", "empty_object"].includes(resultName)) {
-    return "F-plugin-4";
-  }
-  if (resultName === "empty_list" && driver.family === "ingest") {
-    return "F-plugin-4";
-  }
-  return null;
-}
-
 describe("route family x simulated result", { concurrency: 8 }, () => {
   for (const driver of DRIVERS) {
     for (const resultName of Object.keys(RESULTS)) {
       const isEmptyRead = resultName === "empty_list" && driver.family === "query";
-      test(`${driver.family}.${resultName} via ${driver.id}`, async (t) =>
+      test(`${driver.family}.${resultName} via ${driver.id}`, async () =>
         isolated(driver.id.replace(/\W/g, "-"), driver.env, async ({ sim, sb, reset }) => {
           await driver.setup?.(sb);
           reset();
@@ -329,12 +314,10 @@ describe("route family x simulated result", { concurrency: 8 }, () => {
             assert.ok(requests.length <= 3, `${requests.length} ${driver.family} requests for one call`);
           }
 
-          await expectCorrect(t, knownIssue(driver, resultName), () => {
-            if (isEmptyRead) {
-              assert.equal(outcome.failure, "", "an empty result is not an error");
-              assert.equal(outcome.found, 0, "an empty result must say nothing was found");
-              return;
-            }
+          if (isEmptyRead) {
+            assert.equal(outcome.failure, "", "an empty result is not an error");
+            assert.equal(outcome.found, 0, "an empty result must say nothing was found");
+          } else {
             assert.ok(outcome.failure, "the failure was not reported");
             assert.ok(!outcome.stored, "the surface went on as if the write had succeeded");
             const status = RESULTS[resultName].status;
@@ -347,9 +330,9 @@ describe("route family x simulated result", { concurrency: 8 }, () => {
             if (["reset", "timeout"].includes(resultName) && driver.id !== "hook.stop") {
               assert.match(outcome.failure, TRANSPORT, `the report gives no cause: "${outcome.failure.trim()}"`);
             }
-          });
+          }
 
-          if (driver.afterFailure && !isEmptyRead && !knownIssue(driver, resultName)) {
+          if (driver.afterFailure && !isEmptyRead) {
             await driver.afterFailure(sb, sim, reset);
           }
           driver.covers.forEach((key) => covered.add(key));
@@ -447,6 +430,33 @@ describe("every hook and command against good answers", { concurrency: 8 }, () =
     })
   );
 
+  test("recall output marks what the caps cut", async () =>
+    isolated("caps", { HYDRADB_MAX_CONTEXT_CHARS: "1200" }, async ({ sim, sb }) => {
+      const stored = Array.from({ length: 40 }, (_, i) => `Step ${i + 1} of the ledger cutover was verified.`).join(" ");
+      const [recorded] = FIXTURES.families.query.ok_memory.body.data.chunks;
+      const chunks = [1, 2, 3].map((n) => ({ ...recorded, id: `memory-${n}`, chunk_uuid: `memory-${n}_chunk`, chunk_content: stored, extra_context_ids: null }));
+      sim.setQueryChunks("memory", chunks);
+      const marker = (text) => /^([\s\S]*) \[truncated: (\d+) more characters; source (\S+)\]$/.exec(text);
+
+      const [first] = parseStdoutJson((await sb.run(["query", "--json", "ledger cutover"])).stdout).memory.chunks;
+      const cut = marker(first.text);
+      assert.ok(cut, `query --json cut the chunk without saying so: ${first.text.slice(-80)}`);
+      assert.ok(first.text.length <= 1200 && stored.startsWith(cut[1]));
+      assert.equal(cut[1].length + Number(cut[2]), stored.length);
+      assert.equal(first.textLength, stored.length);
+      assert.equal(cut[3], "memory-1");
+
+      const hook = await runHook(sb, "user-prompt-submit", hookInput.userPromptSubmit(sb, "c1", "How was the ledger cutover verified?"));
+      assertHookContract("user-prompt-submit", hook);
+      const context = parseStdoutJson(hook.stdout).hookSpecificOutput.additionalContext;
+      assert.ok(context.length <= 1200, `block is ${context.length} characters`);
+      const chunkCut = /\[truncated: (\d+) more characters; source memory-1\]/.exec(context);
+      assert.ok(chunkCut, "the 700 character chunk cap cut the note and the block does not say so");
+      // Chunk 2 is cut by the block cap and chunk 3 never starts.
+      assert.match(context, /\nChunk 2\n[\s\S]* \[truncated: \d+ more characters, 1 more result not shown; query HydraDB for the rest\]\n<\/hydradb-context>$/);
+    })
+  );
+
   test("Stop with stop_hook_active sends nothing", async () =>
     isolated("guard", { HYDRADB_CAPTURE_MODE: "both" }, async ({ sim, sb, reset }) => {
       await runHook(sb, "user-prompt-submit", hookInput.userPromptSubmit(sb, "g1", "What is the rollback plan for this release?"), { env: { HYDRADB_AUTO_RECALL: "false" } });
@@ -457,15 +467,13 @@ describe("every hook and command against good answers", { concurrency: 8 }, () =
     })
   );
 
-  test("ingest --note --json stores only the note text (F-plugin-1)", async (t) =>
+  test("ingest --note --json stores only the note text", async () =>
     isolated("note-json", {}, async ({ sim, sb }) => {
       const run = await sb.run(["ingest", "--note", "--json", "Standups", "moved", "to", "ten."]);
       assert.equal(run.code, 0, run.stderr);
       const stored = JSON.parse(sim.requests[0].form.memories)[0].text;
-      await expectCorrect(t, "F-plugin-1", () => {
-        assert.equal(stored, "Standups moved to ten.");
-        assert.ok(parseStdoutJson(run.stdout), "--json printed no JSON");
-      });
+      assert.equal(stored, "Standups moved to ten.");
+      assert.ok(parseStdoutJson(run.stdout), "--json printed no JSON");
     })
   );
 });
@@ -491,7 +499,7 @@ describe("whole run", () => {
     assert.equal(marked.length, 0);
   });
 
-  test("npm run check sends no request from a configured shell (F-plugin-2)", async (t) =>
+  test("npm run check sends no request from a configured shell", async () =>
     isolated("check-env", {}, async ({ sim }) => {
       // A developer shell configured for HydraDB; check.mjs passes it to its subprocesses.
       const run = await runProcess(process.execPath, [path.join(PLUGIN_ROOT, "scripts", "check.mjs")], {
@@ -508,10 +516,8 @@ describe("whole run", () => {
         }
       });
       const sent = sim.requests.map((request) => `${request.method} ${request.path} database=${request.json?.database}`);
-      await expectCorrect(t, "F-plugin-2", () => {
-        assert.deepEqual(sent, [], "the unit checks reached the configured API");
-        assert.equal(run.code, 0, run.stderr.slice(0, 400));
-      });
+      assert.deepEqual(sent, [], "the unit checks reached the configured API");
+      assert.equal(run.code, 0, run.stderr.slice(0, 400));
     })
   );
 });
