@@ -1318,27 +1318,33 @@ process.stdout.write(`${args.host}: synced ${args.step} into ${args.fork} from $
 //|   };
 //| }
 //|
-//| const CURSOR_FIELDS = {
-//|   "session-start": (sessionId) => ({ session_id: sessionId, is_background_agent: false, composer_mode: "agent" }),
-//|   "session-sync-hook": (sessionId) => ({ session_id: sessionId, is_background_agent: false, composer_mode: "agent" }),
-//|   "user-prompt-submit": (_sessionId, data) => ({ prompt: data.prompt, attachments: [] }),
-//|   "post-tool-use": (_sessionId, data) => ({ file_path: data.filePath, edits: [{ old_string: "", new_string: data.content }] }),
-//|   stop: () => ({ status: "completed", loop_count: 0 })
+//| // The events each kind of host fires for one session of one turn, in the order it fires them,
+//| // and the stdin it sends for each. `data` holds the turn: prompt, reply, filePath, content.
+//| const TURN = {
+//|   claude: {
+//|     SessionStart: (sandbox, sessionId) => hookInput.sessionStart(sandbox, sessionId),
+//|     UserPromptSubmit: (sandbox, sessionId, data) => hookInput.userPromptSubmit(sandbox, sessionId, data.prompt),
+//|     PostToolUse: (sandbox, sessionId, data) => hookInput.postToolUse(sandbox, sessionId, "Write", { file_path: data.filePath, content: data.content }),
+//|     Stop: (sandbox, sessionId, data) => hookInput.stop(sandbox, sessionId, data.reply)
+//|   },
+//|   cursor: {
+//|     sessionStart: (sandbox, sessionId) => cursorInput(sandbox, sessionId, "sessionStart", { session_id: sessionId, is_background_agent: false, composer_mode: "agent" }),
+//|     beforeSubmitPrompt: (sandbox, sessionId, data) => cursorInput(sandbox, sessionId, "beforeSubmitPrompt", { prompt: data.prompt, attachments: [] }),
+//|     afterFileEdit: (sandbox, sessionId, data) => cursorInput(sandbox, sessionId, "afterFileEdit", { file_path: data.filePath, edits: [{ old_string: "", new_string: data.content }] }),
+//|     afterAgentResponse: (sandbox, sessionId, data) => cursorInput(sandbox, sessionId, "afterAgentResponse", { text: data.reply }),
+//|     stop: (sandbox, sessionId) => cursorInput(sandbox, sessionId, "stop", { status: "completed", loop_count: 0 })
+//|   }
 //| };
+//|
+//| /** The events this host fires for one turn, in order. */
+//| export const TURN_EVENTS = Object.keys(TURN[HOST.payloads]);
 //|
 //| /**
 //|  * Run a registered hook the way the host runs it: the stdin the host sends for its event, from
 //|  * the working directory the host runs it in. `data` holds the turn: prompt, reply, filePath, content.
 //|  */
 //| export async function runHostHook(sandbox, hook, sessionId, data) {
-//|   const claude = {
-//|     "session-start": () => hookInput.sessionStart(sandbox, sessionId),
-//|     "session-sync-hook": () => hookInput.sessionStart(sandbox, sessionId),
-//|     "user-prompt-submit": () => hookInput.userPromptSubmit(sandbox, sessionId, data.prompt),
-//|     "post-tool-use": () => hookInput.postToolUse(sandbox, sessionId, "Write", { file_path: data.filePath, content: data.content }),
-//|     stop: () => hookInput.stop(sandbox, sessionId, data.reply)
-//|   };
-//|   const input = HOST.payloads === "cursor" ? cursorInput(sandbox, sessionId, hook.event, CURSOR_FIELDS[hook.subcommand](sessionId, data)) : claude[hook.subcommand]();
+//|   const input = TURN[HOST.payloads][hook.event](sandbox, sessionId, data);
 //|   const root = HOST.hookCwd[hook.event] === "plugin" ? await sandbox.install() : undefined;
 //|   return { hook: hook.key, ...(await runHook(sandbox, hook.subcommand, input, { cwd: root || sandbox.workspace, root })) };
 //| }
@@ -1649,7 +1655,7 @@ process.stdout.write(`${args.host}: synced ${args.step} into ${args.fork} from $
 //| import { HOST, NOTE_TITLE, sessionTitle, TRANSCRIPT_HEADING } from "./lib/host.mjs";
 //| import { expectCorrect } from "./lib/known.mjs";
 //| import { createResults } from "./lib/results.mjs";
-//| import { createSandbox, hookContext, hookInput, parseStdoutJson, PLUGIN_ROOT, runHook, runHostHook, writeTranscript } from "./lib/sandbox.mjs";
+//| import { createSandbox, hookContext, hookInput, parseStdoutJson, PLUGIN_ROOT, runHook, runHostHook, TURN_EVENTS, writeTranscript } from "./lib/sandbox.mjs";
 //| import { coverageGaps, hookKeys, hookSpec } from "./lib/surface.mjs";
 //@ end
 
@@ -1797,10 +1803,8 @@ process.stdout.write(`${args.host}: synced ${args.step} into ${args.fork} from $
 //|   // Its own file names, so no seed lookup by title can pick up what this session stores.
 //|   await hostFlow.writeFile("docs/host-flow.md", TEXT.hostDoc);
 //|   runs.hostFlow = [];
-//|   for (const subcommand of ["session-start", "session-sync-hook", "user-prompt-submit", "post-tool-use", "stop"]) {
-//|     const hook = registeredHooks().find((entry) => entry.subcommand === subcommand);
-//|     if (!hook) continue;
-//|     const filePath = subcommand === "post-tool-use" ? await hostFlow.writeFile("docs/edited.md", TEXT.hostEdit) : "";
+//|   for (const hook of TURN_EVENTS.flatMap((event) => registeredHooks().filter((entry) => entry.event === event))) {
+//|     const filePath = hook.subcommand === "post-tool-use" ? await hostFlow.writeFile("docs/edited.md", TEXT.hostEdit) : "";
 //|     runs.hostFlow.push(await runHostHook(hostFlow, hook, HOST_FLOW_SESSION, { prompt: TEXT.hostPrompt, reply: TEXT.hostReply, filePath, content: TEXT.hostEdit }));
 //|   }
 //|   runs.hostFlowState = await hostFlow.state();
@@ -2188,10 +2192,8 @@ process.stdout.write(`${args.host}: synced ${args.step} into ${args.fork} from $
 //# A host that loads a JS shim runs its turn through the shim.
 //@ find
 //|   runs.hostFlow = [];
-//|   for (const subcommand of ["session-start", "session-sync-hook", "user-prompt-submit", "post-tool-use", "stop"]) {
-//|     const hook = registeredHooks().find((entry) => entry.subcommand === subcommand);
-//|     if (!hook) continue;
-//|     const filePath = subcommand === "post-tool-use" ? await hostFlow.writeFile("docs/edited.md", TEXT.hostEdit) : "";
+//|   for (const hook of TURN_EVENTS.flatMap((event) => registeredHooks().filter((entry) => entry.event === event))) {
+//|     const filePath = hook.subcommand === "post-tool-use" ? await hostFlow.writeFile("docs/edited.md", TEXT.hostEdit) : "";
 //|     runs.hostFlow.push(await runHostHook(hostFlow, hook, HOST_FLOW_SESSION, { prompt: TEXT.hostPrompt, reply: TEXT.hostReply, filePath, content: TEXT.hostEdit }));
 //|   }
 //@ replace
@@ -2199,10 +2201,8 @@ process.stdout.write(`${args.host}: synced ${args.step} into ${args.fork} from $
 //|   if (HOST.adapter) {
 //|     runs.hostFlow = await runAdapterTurn(hostFlow, HOST_FLOW_SESSION, { prompt: TEXT.hostPrompt, reply: TEXT.hostReply, editPath: "docs/edited.md", content: TEXT.hostEdit });
 //|   }
-//|   for (const subcommand of HOST.adapter ? [] : ["session-start", "session-sync-hook", "user-prompt-submit", "post-tool-use", "stop"]) {
-//|     const hook = registeredHooks().find((entry) => entry.subcommand === subcommand);
-//|     if (!hook) continue;
-//|     const filePath = subcommand === "post-tool-use" ? await hostFlow.writeFile("docs/edited.md", TEXT.hostEdit) : "";
+//|   for (const hook of HOST.adapter ? [] : TURN_EVENTS.flatMap((event) => registeredHooks().filter((entry) => entry.event === event))) {
+//|     const filePath = hook.subcommand === "post-tool-use" ? await hostFlow.writeFile("docs/edited.md", TEXT.hostEdit) : "";
 //|     runs.hostFlow.push(await runHostHook(hostFlow, hook, HOST_FLOW_SESSION, { prompt: TEXT.hostPrompt, reply: TEXT.hostReply, filePath, content: TEXT.hostEdit }));
 //|   }
 //@ end
@@ -2246,9 +2246,9 @@ process.stdout.write(`${args.host}: synced ${args.step} into ${args.fork} from $
 
 //@ edit suite e2e/live.test.mjs
 //@ find
-//| import { createSandbox, hookContext, hookInput, parseStdoutJson, PLUGIN_ROOT, runHook, runHostHook, writeTranscript } from "./lib/sandbox.mjs";
+//| import { createSandbox, hookContext, hookInput, parseStdoutJson, PLUGIN_ROOT, runHook, runHostHook, TURN_EVENTS, writeTranscript } from "./lib/sandbox.mjs";
 //@ replace
-//| import { createSandbox, hookContext, hookInput, parseStdoutJson, PLUGIN_ROOT, runAdapter, runAdapterTurn, runHook, runHostHook, writeTranscript } from "./lib/sandbox.mjs";
+//| import { createSandbox, hookContext, hookInput, parseStdoutJson, PLUGIN_ROOT, runAdapter, runAdapterTurn, runHook, runHostHook, TURN_EVENTS, writeTranscript } from "./lib/sandbox.mjs";
 //@ end
 
 //@ edit suite e2e/simulated.test.mjs
