@@ -109,12 +109,12 @@ const HOSTS = {
       output: "flat",
       commands: "node",
       // https://cursor.com/docs/hooks: plugin hooks run from the plugin's install directory,
-      // except stop, which runs from the workspace root.
+      // except stop, which runs from the workspace root. scripts/cursor-hook.mjs maps this stdin
+      // onto the engine's.
       payloads: "cursor",
-      hookCwd: { sessionStart: "plugin", afterFileEdit: "plugin" },
+      hookCwd: { sessionStart: "plugin", beforeSubmitPrompt: "plugin", afterFileEdit: "plugin", afterAgentResponse: "plugin" },
       check: "scripts/check.mjs",
-      adapter: null,
-      known: { "capture.host_flow": "F-forks-2", "edit.host_flow": "F-forks-3", "sync.host_flow": "F-forks-4" }
+      adapter: null
     }
   },
   // The three hosts below load a JS shim that spawns scripts/run-plugin.sh for each handler.
@@ -1958,7 +1958,8 @@ process.stdout.write(`${args.host}: synced ${args.step} into ${args.fork} from $
 //@ end
 
 //@ edit check:cursor scripts/check.mjs
-//# Cursor's hooks.json is versioned and lists flat { command } entries per camelCase event.
+//# Cursor's hooks.json is versioned and lists flat { command } entries per camelCase event; a turn
+//# is captured from beforeSubmitPrompt, afterAgentResponse and stop.
 //@ find
 //| for (const hookName of ["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"]) {
 //|   const entries = hookConfig.hooks?.[hookName] || [];
@@ -1967,10 +1968,21 @@ process.stdout.write(`${args.host}: synced ${args.step} into ${args.fork} from $
 //@ replace
 //| assert.equal(hookConfig.version, 1, "Cursor hooks.json needs a top-level version");
 //| // Cursor hooks are a flat list of { command } entries per event (no nested "hooks").
-//| for (const hookName of ["sessionStart", "afterFileEdit", "stop"]) {
+//| for (const hookName of ["sessionStart", "beforeSubmitPrompt", "afterFileEdit", "afterAgentResponse", "stop"]) {
 //|   const entries = hookConfig.hooks?.[hookName] || [];
 //|   assert.ok(entries.length > 0, `${hookName} should be configured`);
 //|   const commands = entries.map((entry) => entry.command || "");
+//@ end
+
+//@ edit check:cursor scripts/check.mjs
+//# Cursor's hook adapter is checked with the engine.
+//@ find
+//|   "scripts/lib/workspace-sync.mjs"
+//| ];
+//@ replace
+//|   "scripts/lib/workspace-sync.mjs",
+//|   "scripts/cursor-hook.mjs"
+//| ];
 //@ end
 
 //@ edit check:cursor scripts/check.mjs
