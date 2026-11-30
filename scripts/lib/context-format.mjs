@@ -99,7 +99,7 @@ export function buildContextString(label, result) {
     lines.push(rendered.length > limit ? `${rendered.slice(0, limit)} [additional data omitted]` : rendered);
     lines.push("");
   }
-  if (result?.llmPrompt) {
+  if (result?.llmPrompt && !result?.chunks?.length) {
     lines.push(`=== ${label} ===`, result.llmPrompt);
     return lines.join("\n").trim();
   }

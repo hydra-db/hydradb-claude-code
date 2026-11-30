@@ -4,6 +4,96 @@ import { buildHydraContextBlock } from "../scripts/lib/context-format.mjs";
 import { createHydraWrapper } from "../scripts/lib/hydra/index.mjs";
 import { HydraClient, normalizeRetrievalResponse } from "../scripts/lib/hydra-client.mjs";
 
+test("released SDK keeps split knowledge and memory multipart payloads", async () => {
+  const items = [{ id: "workspace-id", title: "README.md", content: { text: "Workspace evidence" } }];
+  const memories = [{ source_id: "memory-id", text: "Conversation evidence", infer: true }];
+  const calls = [];
+  const client = new HydraClient({ apiKey: "synthetic-ingest-key", tenantId: "database", subTenantId: "collection",
+    fetch: async (url, init) => {
+      const form = init.body;
+      const kind = form.get("type");
+      calls.push(kind);
+      assert.ok(String(url).endsWith("/context/ingest"));
+      assert.equal(form.get("database"), "database");
+      assert.equal(form.get("tenant_id"), "database");
+      assert.equal(form.get("collection"), "collection");
+      assert.equal(new Headers(init.headers).get("API-Version"), "2");
+      assert.equal(new Headers(init.headers).get("authorization"), "Bearer synthetic-ingest-key");
+      assert.ok(init.signal);
+      assert.deepEqual(JSON.parse(form.get(kind === "knowledge" ? "app_knowledge" : "memories")), kind === "knowledge" ? items : memories);
+      return Response.json({ success: true, data: { results: [{ id: kind === "knowledge" ? "workspace-id" : "memory-id", status: "queued" }] } });
+    }
+  });
+  const knowledge = await client.uploadKnowledge(items);
+  const memory = await client.addMemories(memories);
+  assert.deepEqual(knowledge.acceptedIds, ["workspace-id"]);
+  assert.deepEqual(knowledge.failedIds, []);
+  assert.deepEqual(memory.acceptedIds, ["memory-id"]);
+  assert.deepEqual(memory.failedIds, []);
+  assert.deepEqual(calls, ["knowledge", "memory"]);
+});
+
+test("database deletion accepts the production 202 cleanup envelope", async () => {
+  const wrapper = createHydraWrapper({ apiKey: "synthetic-delete-key", fetch: async (url, init) => {
+    const parsed = new URL(url);
+    assert.ok(parsed.pathname.endsWith("/databases"));
+    assert.equal(parsed.searchParams.get("database"), "database");
+    assert.equal(init.method, "DELETE");
+    assert.equal(new Headers(init.headers).get("API-Version"), "2");
+    return Response.json({ success: true, data: { database: "database", deleted: true, cleanup_pending: true } }, { status: 202 });
+  } });
+  const result = await wrapper.databases.delete({ database: "database" });
+  assert.equal(result.database, "database");
+  assert.equal(result.cleanup_pending, true);
+  const conflict = createHydraWrapper({ apiKey: "synthetic-delete-key", fetch: async () =>
+    Response.json({ success: false, data: null, error: { code: "DELETE_IN_PROGRESS", message: "Cleanup already running" } }, { status: 409 })
+  });
+  await assert.rejects(conflict.databases.delete({ database: "database" }), error => {
+    assert.match(error.message, /409/);
+    assert.match(error.message, /DELETE_IN_PROGRESS/);
+    assert.match(error.message, /Cleanup already running/);
+    return true;
+  });
+});
+
+test("inspect and ingestion status preserve production structured errors and source failures", async () => {
+  for (const operation of ["inspect", "ingestionStatus"]) {
+    for (const status of [401, 402, 404, 422, 500]) {
+      let calls = 0;
+      const wrapper = createHydraWrapper({ apiKey: "synthetic-status-key", tenantId: "database", subTenantId: "collection",
+        fetch: async (url, init) => {
+          calls++;
+          const parsed = new URL(url);
+          assert.equal(parsed.searchParams.get("database"), "database");
+          assert.equal(parsed.searchParams.get("collection"), "collection");
+          assert.equal(init.method, "GET");
+          if (operation === "inspect") assert.equal(parsed.searchParams.get("mode"), "both");
+          return Response.json({ success: false, data: null,
+            error: { code: "SUBSCRIPTION_REQUIRED", message: "Upgrade required", param: "database", details: { plan: "ship" } },
+            detail: { error: "Upgrade required", upgrade_url: "https://example.invalid/upgrade" }
+          }, { status });
+        }
+      });
+      await assert.rejects(wrapper.context[operation]({ id: "source-id", ids: ["source-id"], mode: "both" }), error => {
+        assert.match(error.message, new RegExp(String(status)));
+        assert.match(error.message, /SUBSCRIPTION_REQUIRED/);
+        assert.match(error.message, /Upgrade required/);
+        assert.match(error.message, /https:\/\/example\.invalid\/upgrade/);
+        assert.match(error.message, /ship/);
+        return true;
+      });
+      assert.equal(calls, 1);
+    }
+  }
+  const wrapper = createHydraWrapper({ apiKey: "synthetic-status-key", tenantId: "database", fetch: async () =>
+    Response.json({ success: true, data: { results: [{ id: "unknown-source", status: "errored", error: { code: "FILE_NOT_FOUND", message: "Source not found" } }] } })
+  });
+  const result = await wrapper.context.ingestionStatus({ ids: ["unknown-source"] });
+  assert.equal(result.results[0].status, "errored");
+  assert.equal(result.results[0].error.code, "FILE_NOT_FOUND");
+});
+
+
 test("real SDK split recall retains graph and declared relation provenance with redacted opaque metadata", async () => {
   const credential = "production-retention-test-credential";
   const graph = { paths: [{ chunk_ids: ["chunk-1"], combined_context: `Graph evidence ${credential}`,
@@ -114,6 +204,19 @@ test("retrieval preserves and safely renders server prompts", () => {
   assert.match(context, /Reference only/);
   assert.match(context, /=== KNOWLEDGE ===/);
   assert.match(context, /camel prompt/);
+});
+
+test("chunk rendering retains owner text and cut markers alongside a server prompt", () => {
+  const stored = "Owner chunk evidence ".repeat(55);
+  const result = normalizeRetrievalResponse({
+    chunks: [{ id: "source-id", chunk_content: stored }],
+    llm_prompt: "Stale server summary"
+  });
+  assert.equal(result.llmPrompt, "Stale server summary");
+  const context = buildHydraContextBlock({ query: "q", knowledge: result, maxContextChars: 3000 });
+  assert.match(context, /Owner chunk evidence/);
+  assert.match(context, /\[truncated: \d+ more characters; source source-id\]/);
+  assert.ok(!context.includes("Stale server summary"));
 });
 
 test("recall forwards snake_case options through its wrapper", async () => {
