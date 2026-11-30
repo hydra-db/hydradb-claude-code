@@ -11,6 +11,7 @@
 // budgets, and send API-Version: 2 (the SDK does this).
 
 import { HydraDBClient, HydraDBError, HydraDBTimeoutError } from "../../vendor/hydradb-sdk.mjs";
+import { redactSecrets, registerSecret } from "../sanitize.mjs";
 
 const DEFAULT_API_BASE = "https://api.hydradb.com";
 const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
@@ -44,20 +45,41 @@ function coerceBody(body) {
   }
 }
 
+// The SDK aborts a request that outlives timeoutInSeconds with this reason and
+// raises it as a plain HydraDBError whose cause is the string, not as a
+// HydraDBTimeoutError.
+const SDK_TIMEOUT_REASON = "timeout";
+
+// A transport failure has no status or body; its cause chain says what happened
+// (undici: "fetch failed" -> "other side closed" with code UND_ERR_SOCKET).
+function describeCauses(error) {
+  const parts = [];
+  for (let cause = error; cause instanceof Error; cause = cause.cause) {
+    const text = cause.code ? `${cause.message} (${cause.code})` : cause.message;
+    if (text && !parts.includes(text)) {
+      parts.push(text);
+    }
+  }
+  return parts.join(": ");
+}
+
 function translateError(error, label, timeoutMs) {
   if (error instanceof HydraWrapperError) {
     return error;
   }
-  if (error instanceof HydraDBTimeoutError) {
+  if (error instanceof HydraDBTimeoutError || (error instanceof HydraDBError && error.cause === SDK_TIMEOUT_REASON)) {
     return new HydraWrapperError(`${label} timed out after ${timeoutMs}ms`);
+  }
+  if (error instanceof HydraDBError && error.statusCode == null && error.body == null) {
+    return new HydraWrapperError(redactSecrets(`${label} failed: ${describeCauses(error) || "no response"}`));
   }
   if (error instanceof HydraDBError) {
     const status = error.statusCode != null ? ` with ${error.statusCode}` : "";
     const body = coerceBody(error.body);
-    return new HydraWrapperError(`${label} failed${status}${body ? `: ${body}` : ""}`);
+    return new HydraWrapperError(redactSecrets(`${label} failed${status}${body ? `: ${body}` : ""}`));
   }
   const message = error instanceof Error ? error.message : String(error);
-  return new HydraWrapperError(`${label} failed: ${message}`);
+  return new HydraWrapperError(redactSecrets(`${label} failed: ${message}`));
 }
 
 // The SDK deserializes the v2 wire response into camelCase (deletedCount,
@@ -103,6 +125,21 @@ function unwrapAndNormalize(value) {
 // snake_case, so this reads the raw envelope directly.
 function isEnvelopeSuccessFalse(value) {
   return Boolean(value && typeof value === "object" && "success" in value && value.success === false);
+}
+
+// A 200 is a HydraDB result only when it carries the field its route answers
+// with: the server always sends `chunks` for /query and `results` for ingest and
+// delete. `{}`, a proxy's HTML page, and the SDK's own descriptor for a non-JSON
+// 200 ({ok:false,error:{reason:"non-json",raw_body}}, which it returns as the
+// body instead of throwing) are not, and reading them as an empty success would
+// lose a write or report an outage as an empty database.
+function requireResult(label, data, isResult) {
+  if (data && typeof data === "object" && isResult(data)) {
+    return data;
+  }
+  throw new HydraWrapperError(
+    redactSecrets(`${label} returned a response that is not a HydraDB result: ${coerceBody(data).slice(0, 300)}`)
+  );
 }
 
 // Deletion is inherently PER ID: a batched delete can return a mix of deleted
@@ -158,19 +195,38 @@ function classifyDeletion(requestedIds, envelope, data) {
     return none;
   }
   // No per-item detail: fall back to the integer counts, all-or-none. A count
-  // that covers every requested id (or the absence of any negative signal on an
-  // otherwise-successful response) confirms all; a zero or partial count that
+  // that covers every requested id confirms all; a zero or partial count that
   // cannot be attributed to specific ids confirms none (retain + retry).
-  const count =
-    data.deleted_count !== undefined
-      ? Number(data.deleted_count)
-      : data.user_memory_deleted !== undefined
-        ? Number(data.user_memory_deleted)
-        : undefined;
-  if (count === undefined || count >= requestedIds.length) {
-    return all;
+  const count = Number(data.deleted_count ?? data.user_memory_deleted);
+  return count >= requestedIds.length ? all : none;
+}
+
+/**
+ * Split requested ids into accepted and failed from the per-item ingest results.
+ * @param requestedIds string[] - ids submitted in this batch
+ * @param data object - normalized ingest response envelope
+ * @return object - { acceptedIds, failedIds }; unconfirmed items stay failed for retry
+ */
+export function classifyIngestion(requestedIds, data = {}) {
+  const ids = (requestedIds || []).map((id) => String(id));
+  if (!ids.length) {
+    return { acceptedIds: [], failedIds: [] };
   }
-  return none;
+  const results = Array.isArray(data.results) ? data.results : [];
+  // Accept an id only when a result confirms it without a failure signal; an id
+  // missing from the results (all of them, for an empty list) is unconfirmed and
+  // stays failed for retry rather than being counted as stored.
+  const confirmed = new Set(
+    results
+      .filter((r) => r && r.id != null && !(r.status === "failed" || r.error || r.error_code))
+      .map((r) => String(r.id))
+  );
+  const accepted = data.success === false ? [] : ids.filter((id) => confirmed.has(id));
+  const acceptedSet = new Set(accepted);
+  return {
+    acceptedIds: accepted,
+    failedIds: ids.filter((id) => !acceptedSet.has(id))
+  };
 }
 
 export function createHydraWrapper({
@@ -184,6 +240,7 @@ export function createHydraWrapper({
   sdkClient,
   fetch: fetchImpl
 } = {}) {
+  registerSecret(apiKey);
   const database = tenantId || "";
   const collection = subTenantId ?? "";
 
@@ -278,7 +335,10 @@ export function createHydraWrapper({
         });
       }
       const envelope = await call("/query", timeoutMs, () => queryClient.query(request, requestOptions(timeoutMs)));
-      const data = unwrapAndNormalize(envelope);
+      const data = requireResult(
+        "/query", unwrapAndNormalize(envelope),
+        (data) => Array.isArray(data.chunks) || data.chunks === null
+      );
       const warnings = snakeCaseKeys(envelope?.meta?.warnings);
       return warnings != null && data && typeof data === "object" && !Array.isArray(data)
         ? { ...data, warnings: data.warnings ?? warnings }
@@ -304,8 +364,12 @@ export function createHydraWrapper({
         ...(args.documents != null ? { documents: args.documents } : {}),
         ...(args.upsert != null ? { upsert: String(args.upsert) } : {})
       };
-      return unwrapAndNormalize(
-        await call("/context/ingest", timeoutMs, () => client.context.ingest(request, requestOptions(timeoutMs)))
+      return requireResult(
+        "/context/ingest",
+        unwrapAndNormalize(
+          await call("/context/ingest", timeoutMs, () => client.context.ingest(request, requestOptions(timeoutMs)))
+        ),
+        (data) => "results" in data
       );
     },
 
@@ -360,7 +424,11 @@ export function createHydraWrapper({
       const envelope = await call("/context (delete)", timeoutMs, () =>
         client.context.delete(request, requestOptions(timeoutMs))
       );
-      const data = unwrapAndNormalize(envelope) ?? {};
+      const data = requireResult(
+        "/context (delete)",
+        unwrapAndNormalize(envelope),
+        (data) => Array.isArray(data.results) || data.deleted_count !== undefined || data.user_memory_deleted !== undefined
+      );
       const { deletedIds, failedIds } = classifyDeletion(requestedIds, envelope, data);
       return { deletedIds, failedIds, data };
     }

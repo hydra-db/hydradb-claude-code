@@ -1,5 +1,5 @@
-import { createHydraWrapper } from "./hydra/index.mjs";
-import { redactSecrets, unwrapAppKnowledgeEnvelope } from "./sanitize.mjs";
+import { createHydraWrapper, classifyIngestion } from "./hydra/index.mjs";
+import { chunkCutMarker, redactSecrets, truncateMarked, unwrapAppKnowledgeEnvelope } from "./sanitize.mjs";
 
 const DEFAULT_API_BASE = "https://api.hydradb.com";
 const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
@@ -357,6 +357,36 @@ function extractDetailedQueryPaths(response) {
   return paths.map((entry) => sanitizePath(entry)).filter(Boolean).slice(0, 4);
 }
 
+// Recall keeps at most CHUNK_TEXT_CHARS of each chunk. A cut chunk says so and how much it left
+// out; `textLength` is the stored text's length, so a later, smaller cut can count from it.
+const CHUNK_TEXT_CHARS = 1200;
+
+function normalizeChunk(chunk) {
+  const stored = redactSecrets(extractChunkText(chunk)).trim();
+  const sourceId = chunk?.source_id || chunk?.id || "";
+  return {
+    title: trimText(redactSecrets(extractChunkTitle(chunk)), 120),
+    sourceTitle: trimText(redactSecrets(extractChunkTitle(chunk)), 120),
+    text: truncateMarked(stored, CHUNK_TEXT_CHARS, (_omitted, kept) => chunkCutMarker(stored.length, kept.length, sourceId)),
+    textLength: stored.length,
+    score:
+      typeof chunk?.score === "number"
+        ? chunk.score
+        : typeof chunk?.relevance_score === "number"
+          ? chunk.relevance_score
+          : undefined,
+    sourceId,
+    chunkUuid: trimText(redactSecrets(extractChunkUuid(chunk)), 120),
+    ...(chunk?.chunk_metadata != null ? { chunkMetadata: redactStructured(chunk.chunk_metadata) } : {}),
+    extraContextIds: extractExtraContextIds(chunk).map((entry) =>
+      trimText(redactSecrets(entry), 120)
+    ),
+    relations: extractChunkRelations(chunk).map((entry) =>
+      trimText(redactSecrets(entry), 120)
+    )
+  };
+}
+
 // Reads the historical snake_case retrieval shape. Its input already arrives
 // snake_cased: recall flows through the wrapper's single normalization seam
 // (scripts/lib/hydra/), which unwraps and snake_cases every SDK response, and
@@ -366,26 +396,7 @@ export function normalizeRetrievalResponse(response, apiKey) {
   const rawChunks = response?.chunks || response?.results || response?.context || [];
   const chunks = Array.isArray(rawChunks)
     ? rawChunks
-        .map((chunk) => ({
-          title: trimText(redactSecrets(extractChunkTitle(chunk)), 120),
-          sourceTitle: trimText(redactSecrets(extractChunkTitle(chunk)), 120),
-          text: trimText(redactSecrets(extractChunkText(chunk))),
-          score:
-            typeof chunk?.score === "number"
-              ? chunk.score
-              : typeof chunk?.relevance_score === "number"
-                ? chunk.relevance_score
-                : undefined,
-          sourceId: chunk?.source_id || chunk?.id || "",
-          chunkUuid: trimText(redactSecrets(extractChunkUuid(chunk)), 120),
-          ...(chunk?.chunk_metadata != null ? { chunkMetadata: redactStructured(chunk.chunk_metadata) } : {}),
-          extraContextIds: extractExtraContextIds(chunk).map((entry) =>
-            trimText(redactSecrets(entry), 120)
-          ),
-          relations: extractChunkRelations(chunk).map((entry) =>
-            trimText(redactSecrets(entry), 120)
-          )
-        }))
+        .map((chunk) => normalizeChunk(chunk))
         .filter((chunk) => chunk.text)
     : [];
 
@@ -493,9 +504,10 @@ export class HydraClient {
   }
 
   async addMemories(memories, options = {}) {
-    // The SDK carries memory items as a JSON string in the multipart `memories`
-    // field; scope and type=memory are supplied by the wrapper.
-    return this._hydra.context.ingest(
+    // Reconcile the per-item outcome against each source_id so a partially
+    // failed batch is not recorded as fully stored.
+    const requestedIds = (memories || []).map((item) => item.source_id).filter(Boolean);
+    const data = await this._hydra.context.ingest(
       {
         kind: "memory",
         memories: JSON.stringify(memories),
@@ -503,6 +515,7 @@ export class HydraClient {
       },
       { timeoutMs: options.timeoutMs ?? this.writeTimeoutMs }
     );
+    return { ...classifyIngestion(requestedIds, data), data };
   }
 
   async addTextMemory(text, options = {}) {
@@ -551,13 +564,15 @@ export class HydraClient {
     // multipart with a top-level tenant_id and preserves each item's
     // client-assigned `id` verbatim — never the old JSON `{app_knowledge:[…]}`
     // body, and never a v1 `app_sources` field.
-    return this._hydra.context.ingest(
+    const requestedIds = (appKnowledge || []).map((item) => item.id).filter(Boolean);
+    const data = await this._hydra.context.ingest(
       {
         kind: "knowledge",
         appKnowledge: JSON.stringify(appKnowledge)
       },
       { timeoutMs: this.writeTimeoutMs }
     );
+    return { ...classifyIngestion(requestedIds, data), data };
   }
 
   // Returns { deletedIds, failedIds, data }: which ids the server confirmed

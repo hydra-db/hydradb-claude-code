@@ -1,0 +1,54 @@
+name: E2E
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 6 * * *"
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    # Fork pull requests get no secrets, so the live tier runs only for this repository's branches.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      HYDRADB_E2E_API_KEY: ${{ secrets.HYDRADB_E2E_API_KEY }}
+      HYDRADB_E2E_BASE_URL: ${{ vars.HYDRADB_E2E_BASE_URL }}
+    steps:
+      - name: Check for the live tier secret
+        id: gate
+        run: |
+          if [ -z "$HYDRADB_E2E_API_KEY" ]; then
+            echo "::notice title=Live e2e did not run::The HYDRADB_E2E_API_KEY secret is not set for this repository, so the live tier was skipped."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.run == 'true'
+
+      - uses: actions/setup-node@v4
+        if: steps.gate.outputs.run == 'true'
+        with:
+          node-version: "20"
+
+      - name: Run the live tier
+        if: steps.gate.outputs.run == 'true'
+        env:
+          HYDRADB_E2E: "1"
+          HYDRADB_E2E_RESULTS: ${{ runner.temp }}/e2e-results.json
+        run: npm run test:e2e
+
+      - name: Upload the results file
+        if: always() && steps.gate.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-results
+          path: ${{ runner.temp }}/e2e-results.json
+          if-no-files-found: warn

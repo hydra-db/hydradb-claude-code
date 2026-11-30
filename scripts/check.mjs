@@ -13,6 +13,15 @@ import { syncWorkspace } from "./lib/workspace-sync.mjs";
 
 const root = process.cwd();
 
+// The checks run the plugin against fakes and temp dirs. A developer shell configured for
+// HydraDB must not reach them, or the plugin sends real requests with the developer's key.
+const nestedCheck = Boolean(process.env.HYDRADB_E2E_NESTED_CHECK);
+for (const name of Object.keys(process.env)) {
+  if (/^HYDRA(DB)?_/.test(name)) {
+    delete process.env[name];
+  }
+}
+
 const scriptFiles = [
   "scripts/plugin.mjs",
   "scripts/lib/config.mjs",
@@ -299,8 +308,14 @@ await syncWorkspace({
   client: {
     tenantId: "tenant-123",
     subTenantId: "",
-    addMemories: async () => {},
-    uploadKnowledge: async () => {},
+    addMemories: async (batch) => ({
+      acceptedIds: (batch || []).map((item) => item.source_id).filter(Boolean),
+      failedIds: []
+    }),
+    uploadKnowledge: async (batch) => ({
+      acceptedIds: (batch || []).map((item) => item.id).filter(Boolean),
+      failedIds: []
+    }),
     deleteKnowledge: async (ids) => {
       syncCalls.push({ type: "knowledge", ids });
     },
@@ -381,9 +396,18 @@ const conformanceResult = await runConformance();
 const httpResult = await runHttpTests();
 const goldenResult = await runGoldenTests(root);
 
+// ── Simulated e2e tier (e2e/README.md): every hook and command against a local API ─
+// The simulated tier itself runs this file to prove it stays offline, and sets
+// HYDRADB_E2E_NESTED_CHECK so that run does not start the tier again.
+if (!nestedCheck) {
+  execFileSync(process.execPath, ["--test", path.join(root, "e2e/simulated.test.mjs")], {
+    stdio: "inherit"
+  });
+}
+
 process.stdout.write(
   `Validated ${scriptFiles.length} core scripts, ${jsonFiles.length} JSON files, recall normalization, ` +
     `hook output, last-recall state, config defaults, the vendored SDK bundle (drift + bare-node load), ` +
     `${conformanceResult.ran} conformance vectors, ${httpResult.tests} HTTP-level wire tests, and ` +
-    `${goldenResult.golden} golden --json shapes.\n`
+    `${goldenResult.golden} golden --json shapes, and the simulated e2e tier.\n`
 );
