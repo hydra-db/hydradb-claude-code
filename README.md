@@ -17,46 +17,56 @@ The plugin gives Claude Code persistent, cross-session memory powered by [HydraD
 
 - **Node.js** >= 18
 - **npm**
-- A **HydraDB** account with an API key and tenant ID — sign up at [hydradb.com](https://hydradb.com)
+- A **HydraDB** account with an API key and a database — sign up at [hydradb.com](https://hydradb.com)
 - **Claude Code** installed
 
 ## Quick Start
 
-```bash
-git clone https://github.com/usecortex/hydradb-claude-code.git
-cd hydradb-claude-code
-make bootstrap
-```
-
-The bootstrap script will:
-1. Verify Node.js >= 18 and npm are installed
-2. Run `npm install`
-3. Create `config.json` from `config.example.json` (if it doesn't already exist)
-4. Run a syntax check
-5. Print next steps
-
-Then set your credentials:
+Set your credentials in the shell that starts Claude Code:
 
 ```bash
 export HYDRADB_API_KEY="your-api-key"
-export HYDRADB_TENANT_ID="your-tenant-id"
+export HYDRADB_DATABASE="your-database"
+# Optional. When it is not set, the plugin uses the database's default collection.
+export HYDRADB_COLLECTION="your-collection"
 ```
 
 Install the plugin in Claude Code:
 
 ```
-/plugin marketplace add /path/to/hydradb-claude-code
+/plugin marketplace add hydra-db/hydradb-claude-code
 /plugin install hydradb@hydradb
 ```
 
-Or, once the repo is public:
+Restart Claude Code and run `/hydradb:status`. It must show `configured: true`.
+
+### From a local checkout
+
+```bash
+git clone https://github.com/hydra-db/hydradb-claude-code.git
+cd hydradb-claude-code
+make bootstrap
+```
+
+The bootstrap script:
+1. Checks that Node.js >= 18 and npm are installed
+2. Runs `npm install`
+3. Creates `config.json` in the checkout from `config.example.json` (if it does not exist)
+4. Runs the checks
+5. Prints the next steps
+
+The plugin reads `config.json` only when `HYDRADB_PLUGIN_CONFIG` names it. To use the file, put your values in it and set:
+
+```bash
+export HYDRADB_PLUGIN_CONFIG="/absolute/path/to/hydradb-claude-code/config.json"
+```
+
+Then install from the checkout:
 
 ```
-/plugin marketplace add usecortex/hydradb-claude-code
+/plugin marketplace add /absolute/path/to/hydradb-claude-code
 /plugin install hydradb@hydradb
 ```
-
-Reload Claude Code and run `/hydradb:status` to verify.
 
 ## Configuration
 
@@ -76,7 +86,7 @@ The plugin resolves configuration from multiple layers (later layers override ea
 {
   "apiBaseUrl": "https://api.hydradb.com",
   "apiKey": "${HYDRADB_API_KEY}",
-  "tenantId": "${HYDRADB_TENANT_ID}",
+  "tenantId": "${HYDRADB_DATABASE}",
   "subTenantId": "",
   "autoRecall": true,
   "autoIngest": true,
@@ -92,8 +102,8 @@ The plugin resolves configuration from multiple layers (later layers override ea
 |---|---|---|
 | `apiBaseUrl` | `https://api.hydradb.com` | HydraDB API endpoint |
 | `apiKey` | — | HydraDB API key (use `${HYDRADB_API_KEY}` to reference env var) |
-| `tenantId` | — | HydraDB tenant ID (use `${HYDRADB_TENANT_ID}` to reference env var) |
-| `subTenantId` | — | Sub-tenant scope; set to `""` for HydraDB's default sub-tenant |
+| `tenantId` | — | HydraDB database (use `${HYDRADB_DATABASE}` to reference env var) |
+| `subTenantId` | `""` | HydraDB collection; `""` uses the database's default collection |
 | `userName` | — | Display name attached to captured memories |
 | `autoRecall` | `true` | Automatically recall HydraDB context on each user prompt |
 | `autoIngest` | `true` | Automatically sync workspace docs on session start |
@@ -121,13 +131,15 @@ The plugin resolves configuration from multiple layers (later layers override ea
 | Variable | Overrides |
 |---|---|
 | `HYDRADB_API_KEY` | `apiKey` |
-| `HYDRADB_TENANT_ID` | `tenantId` |
-| `HYDRADB_SUB_TENANT_ID` | `subTenantId` |
+| `HYDRADB_DATABASE` | `tenantId` |
+| `HYDRADB_COLLECTION` | `subTenantId` |
 | `HYDRADB_BASE_URL` | `apiBaseUrl` |
 | `HYDRADB_USER_NAME` | `userName` |
 | `HYDRADB_REQUEST_TIMEOUT_MS` | `requestTimeoutMs` |
 | `HYDRADB_WRITE_TIMEOUT_MS` | `writeTimeoutMs` |
 | `HYDRADB_DEBUG` | `debug` |
+
+`HYDRADB_TENANT_ID` and `HYDRADB_SUB_TENANT_ID` are deprecated names for `HYDRADB_DATABASE` and `HYDRADB_COLLECTION`. They still work, and the plugin prints a warning when you use them.
 
 ## Usage
 

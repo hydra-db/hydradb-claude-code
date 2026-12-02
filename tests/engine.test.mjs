@@ -273,3 +273,24 @@ test("redaction keeps ordinary coding text", async () => {
     assert.equal(redactSecrets(text), text);
   }
 });
+
+// ---- configuration from the environment only -----------------------------------------------
+
+test("HYDRADB_API_KEY and HYDRADB_DATABASE alone configure the plugin", async () => {
+  const workspace = tempDir("env-ws");
+  const result = await runHook("session-start", {
+    cwd: workspace,
+    env: { HYDRADB_API_KEY: "test-key", HYDRADB_DATABASE: "test-db", CLAUDE_PLUGIN_DATA: tempDir("env-data") }
+  });
+  const context = JSON.parse(result.stdout).hookSpecificOutput.additionalContext;
+  assert.doesNotMatch(context, /not configured/);
+  assert.match(context, /HydraDB is active/);
+});
+
+test("the not-configured message names HYDRADB_DATABASE, not the deprecated name", async () => {
+  const result = await runHook("session-start", { cwd: tempDir("unset-ws"), env: { CLAUDE_PLUGIN_DATA: tempDir("unset-data") } });
+  const context = JSON.parse(result.stdout).hookSpecificOutput.additionalContext;
+  assert.match(context, /not configured/);
+  assert.match(context, /HYDRADB_DATABASE/);
+  assert.doesNotMatch(context, /HYDRADB_TENANT_ID/);
+});

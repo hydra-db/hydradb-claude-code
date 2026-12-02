@@ -27,7 +27,7 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/plugin.mjs" doctor --json
 {
   "apiBaseUrl": "https://api.hydradb.com",
   "apiKey": "${HYDRADB_API_KEY}",
-  "tenantId": "${HYDRADB_TENANT_ID}",
+  "tenantId": "${HYDRADB_DATABASE}",
   "subTenantId": "",
   "autoRecall": true,
   "autoIngest": true,
@@ -45,8 +45,8 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/plugin.mjs" doctor --json
 
 5. Never invent secrets. Prefer environment variables for secret values:
    - `HYDRADB_API_KEY`
-   - `HYDRADB_TENANT_ID`
-   - `HYDRADB_SUB_TENANT_ID` (set it explicitly; `""` is valid if you want HydraDB's default sub-tenant)
+   - `HYDRADB_DATABASE`
+   - optional `HYDRADB_COLLECTION` (when it is not set, the plugin uses the database's default collection)
    - optional `HYDRADB_BASE_URL`
    - optional `HYDRADB_USER_NAME`
 

@@ -524,10 +524,6 @@ export async function loadConfig(cwd, dataDir) {
         : ""
   };
 
-  if (!hasExplicitSubTenantId) {
-    errors.push('subTenantId must be set explicitly. Use "" if you want HydraDB\'s default sub-tenant.');
-  }
-
   if (config.autoIngest) {
     if (config.ingestionMode === "memory" && config.searchMode === "knowledge") {
       errors.push(
@@ -549,7 +545,10 @@ export async function loadConfig(cwd, dataDir) {
   }
 
   return {
-    configured: Boolean(config.apiKey && config.tenantId && hasExplicitSubTenantId),
+    // An empty collection is the API's documented default, so the API key and the database are
+    // enough. Requiring an explicit collection left env-only setups (HYDRADB_API_KEY plus
+    // HYDRADB_DATABASE, as the docs say) "not configured".
+    configured: Boolean(config.apiKey && config.tenantId),
     config,
     projectRoot,
     workspaceName,
