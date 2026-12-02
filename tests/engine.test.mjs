@@ -178,3 +178,38 @@ test("an engine run that outlives its budget is stopped and yields no output", a
   assert.ok(Date.now() - started < 3000, `the runs took ${Date.now() - started} ms`);
   assert.ok(!readLog(fake.log).some((line) => line.startsWith("end")), "the stopped runs never finished");
 });
+
+// ---- parallel sessions -------------------------------------------------------------------
+
+test("parallel writers to state.json lose no session's turns", async () => {
+  const dataDir = tempDir("state");
+  // A large state makes each write slow enough for the writers to overlap.
+  const files = Object.fromEntries(Array.from({ length: 3000 }, (_, i) => [`/w/doc-${i}.md`, { digest: "x".repeat(64), relPath: `doc-${i}.md` }]));
+  fs.writeFileSync(path.join(dataDir, "state.json"), JSON.stringify({ version: 1, files, sessions: {}, lastSessionId: "", lastRecall: null }));
+  const stateUrl = pathToFileURL(path.join(ROOT, "scripts/lib/state.mjs")).href;
+  const writer = `
+    const { readState, writeState } = await import(${JSON.stringify(stateUrl)});
+    const [dir, id, count] = process.argv.slice(1);
+    for (let i = 0; i < Number(count); i++) {
+      const state = await readState(dir);
+      const session = (state.sessions[id] ||= {});
+      session.turns = [...(session.turns || []), { user: id + "-" + i }];
+      session.turnsUpdatedAt = new Date().toISOString();
+      await writeState(dir, state);
+    }`;
+  const sessions = ["A", "B", "C", "D"];
+  const count = 20;
+  await Promise.all(
+    sessions.map(
+      (id) =>
+        new Promise((resolve, reject) =>
+          execFile(process.execPath, ["--input-type=module", "-e", writer, dataDir, id, String(count)], (error) => (error ? reject(error) : resolve()))
+        )
+    )
+  );
+  const state = JSON.parse(fs.readFileSync(path.join(dataDir, "state.json"), "utf8"));
+  const turns = Object.fromEntries(sessions.map((id) => [id, state.sessions[id]?.turns?.length ?? 0]));
+  assert.deepEqual(turns, Object.fromEntries(sessions.map((id) => [id, count])));
+  assert.equal(Object.keys(state.files).length, 3000);
+  assert.ok(!fs.existsSync(path.join(dataDir, "state.json.lock")), "the lock is released");
+});

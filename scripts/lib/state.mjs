@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 
 const DEFAULT_STATE = {
   version: 1,
@@ -139,6 +140,51 @@ export async function readState(dataDir) {
 export async function writeState(dataDir, state, { removedFilePaths = [] } = {}) {
   await ensureDataDir(dataDir);
   const statePath = path.join(dataDir, "state.json");
+  await withStateLock(statePath, () => mergeAndWrite(dataDir, statePath, state, removedFilePaths));
+}
+
+// How long a writer waits for another writer's lock before it writes without one, and how old a
+// lock must be before it counts as left behind by a writer that died. A write takes milliseconds.
+const LOCK_WAIT_MS = 10000;
+const LOCK_STALE_MS = 30000;
+
+// Parallel sessions (two terminals, a hook and a command) write state.json at the same time.
+// writeState reads the file, merges, and renames a new file over it; without a lock, a writer
+// that read before another writer's rename replaces that write, and its turns are lost. The lock
+// is a file created with O_EXCL next to state.json, so it also works between processes.
+async function withStateLock(statePath, write) {
+  const lockPath = `${statePath}.lock`;
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  let lock = null;
+  while (!lock) {
+    try {
+      lock = await fs.open(lockPath, "wx");
+    } catch (error) {
+      if (error?.code !== "EEXIST") {
+        break; // the folder does not allow a lock file; write as before
+      }
+      const stat = await fs.stat(lockPath).catch(() => null);
+      if (stat && Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+        await fs.rm(lockPath, { force: true });
+        continue;
+      }
+      if (Date.now() > deadline) {
+        break; // never block a hook for longer than this; write as before
+      }
+      await sleep(5 + Math.floor(Math.random() * 20));
+    }
+  }
+  try {
+    return await write();
+  } finally {
+    if (lock) {
+      await lock.close();
+      await fs.rm(lockPath, { force: true });
+    }
+  }
+}
+
+async function mergeAndWrite(dataDir, statePath, state, removedFilePaths) {
   const current = await readState(dataDir);
   const sessionIds = new Set([
     ...Object.keys(current.sessions || {}),
