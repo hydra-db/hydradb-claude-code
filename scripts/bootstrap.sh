@@ -49,37 +49,17 @@ info "npm install complete"
 
 printf "\n%s\n" "── Configuration ──"
 
-# The loader reads <dataDir>/config.json for every workspace, so write the
-# template there when we can resolve the data directory; a config in the plugin
-# checkout is only read when the plugin folder itself is the open workspace.
-PLUGIN_NAME="$(node -e 'try{process.stdout.write((require("./.claude-plugin/plugin.json").name||"").trim())}catch(e){}' 2>/dev/null || true)"
-if [ -n "${CLAUDE_PLUGIN_DATA:-}" ]; then
-  DATA_DIR="$CLAUDE_PLUGIN_DATA"
-elif [ -n "$PLUGIN_NAME" ]; then
-  DATA_DIR="$HOME/.claude/plugins/data/${PLUGIN_NAME}-inline"
+# The plugin reads a config file from the host's plugin data folder, from the open workspace,
+# or from the path in HYDRADB_PLUGIN_CONFIG. Bootstrap cannot know the first two, and it must not
+# write into the user's home folder before they install anything, so it makes config.json here
+# and tells the user to name it in HYDRADB_PLUGIN_CONFIG.
+CONFIG_PATH="$PROJECT_ROOT/config.json"
+if [ ! -f "$CONFIG_PATH" ]; then
+  cp config.example.json "$CONFIG_PATH"
+  chmod 600 "$CONFIG_PATH"
+  info "Created $CONFIG_PATH from config.example.json"
 else
-  DATA_DIR=""
-fi
-
-if [ -n "$DATA_DIR" ]; then
-  CONFIG_PATH="$DATA_DIR/config.json"
-  if [ ! -f "$CONFIG_PATH" ]; then
-    mkdir -p "$DATA_DIR"
-    cp config.example.json "$CONFIG_PATH"
-    info "Created $CONFIG_PATH (read for every workspace)"
-    warn "Set HYDRADB_API_KEY, HYDRADB_TENANT_ID, and HYDRADB_COLLECTION in your environment, or edit $CONFIG_PATH."
-  else
-    info "$CONFIG_PATH already exists - skipping"
-  fi
-else
-  CONFIG_PATH=".hydradb-plugin.json"
-  if [ ! -f .hydradb-plugin.json ]; then
-    cp config.example.json .hydradb-plugin.json
-    info "Created .hydradb-plugin.json from config.example.json"
-    warn "Set HYDRADB_API_KEY, HYDRADB_TENANT_ID, and HYDRADB_COLLECTION in your environment, or copy .hydradb-plugin.json into each workspace you open."
-  else
-    info ".hydradb-plugin.json already exists - skipping"
-  fi
+  info "$CONFIG_PATH already exists - skipping"
 fi
 
 # ── Syntax check ───────────────────────────────────────────────────────────────
@@ -96,18 +76,18 @@ fi
 
 printf "\n%s\n" "── Next steps ──"
 echo ""
-echo "  1. Set your HydraDB credentials:"
+echo "  1. Set your HydraDB credentials in the shell that starts Claude Code:"
 echo "       export HYDRADB_API_KEY=\"your-api-key\""
-echo "       export HYDRADB_TENANT_ID=\"your-tenant-id\""
-echo "       export HYDRADB_COLLECTION=\"\"   # empty uses the default sub-tenant"
+echo "       export HYDRADB_DATABASE=\"your-database\""
+echo "       export HYDRADB_COLLECTION=\"your-collection\"   # optional"
 echo ""
-echo "  2. Or edit the config file created above with your values:"
-echo "       ${CONFIG_PATH}"
+echo "  2. Or put your values in the config file and point the plugin at it:"
+echo "       export HYDRADB_PLUGIN_CONFIG=\"${CONFIG_PATH}\""
 echo ""
 echo "  3. Install the plugin in Claude Code:"
-echo "       /plugin marketplace add /absolute/path/to/hydradb-claude-code"
+echo "       /plugin marketplace add ${PROJECT_ROOT}"
 echo "       /plugin install hydradb@hydradb"
 echo ""
-echo "  4. Reload Claude Code and run /hydradb:status to verify."
+echo "  4. Restart Claude Code and run /hydradb:status. It must show configured: true."
 echo ""
 info "Bootstrap complete!"

@@ -216,12 +216,15 @@ const ENGINE_FILES = [
   "scripts/plugin.mjs",
   "scripts/lib/config.mjs",
   "scripts/lib/context-format.mjs",
+  "scripts/lib/engine-runner.mjs",
   "scripts/lib/hydra-client.mjs",
   "scripts/lib/hydra/index.mjs",
   "scripts/lib/sanitize.mjs",
   "scripts/lib/state.mjs",
   "scripts/lib/workspace-sync.mjs"
 ];
+// The engine's own regression tests, taken by every fork and run by its check command.
+const TEST_FILES = ["tests/engine.test.mjs"];
 // Claude Code's unit checks, taken only by a fork that already runs them.
 const CHECK_FILES = [
   "conformance/README.md",
@@ -359,6 +362,16 @@ function remove(root, file) {
   fs.rmSync(path.join(root, file), { force: true });
 }
 
+/** package.json text with the engine's regression tests in its check command. */
+function withEngineTests(text) {
+  const pkg = JSON.parse(text);
+  const command = pkg.scripts?.check;
+  if (!command || TEST_FILES.every((file) => command.includes(file))) return text;
+  const missing = TEST_FILES.filter((file) => !command.includes(file));
+  pkg.scripts.check = `${command} && ${missing.map((file) => `node --test ${file}`).join(" && ")}`;
+  return `${JSON.stringify(pkg, null, 2)}\n`;
+}
+
 /** The fork's package.json with the e2e scripts, and the simulated tier in its check command. */
 function packageJson(fork, host) {
   const pkg = JSON.parse(read(fork, "package.json"));
@@ -413,6 +426,8 @@ function sync({ cc, fork, host: hostId, step }) {
   for (const file of ENGINE_FILES) {
     write(fork, file, applyEdits(file, read(cc, file), engineEdits(file), values));
   }
+  for (const file of TEST_FILES) write(fork, file, read(cc, file));
+  write(fork, "package.json", withEngineTests(read(fork, "package.json")));
   if (exists(fork, "conformance/runner.mjs")) {
     for (const file of CHECK_FILES) write(fork, file, read(cc, file));
     const manifests = /const jsonFiles = \[\n((?: {2}"[^"]+",\n)+?)( {2}"hooks\/hooks\.json",)/;
@@ -806,29 +821,6 @@ process.stdout.write(`${args.host}: synced ${args.step} into ${args.fork} from $
 //|   },
 //@ end
 
-//@ edit shared scripts/lib/config.mjs
-//# These hosts run hooks with only environment variables, so an empty collection must not be
-//# an error.
-//@ find
-//|
-//|   if (!hasExplicitSubTenantId) {
-//|     errors.push('subTenantId must be set explicitly. Use "" if you want HydraDB\'s default sub-tenant.');
-//|   }
-//|
-//@ replace
-//@ end
-
-//@ edit shared scripts/lib/config.mjs
-//# The API key and database are enough to be configured; the collection defaults to "".
-//@ find
-//|     configured: Boolean(config.apiKey && config.tenantId && hasExplicitSubTenantId),
-//@ replace
-//|     // Empty sub-tenant is the API's documented org-wide default, so apiKey +
-//|     // tenantId is sufficient; requiring an explicit sub-tenant broke env-only
-//|     // configuration (e.g. hosts that run hooks with no project config file).
-//|     configured: Boolean(config.apiKey && config.tenantId),
-//@ end
-
 //@ edit shared scripts/plugin.mjs
 //# Each host keeps inline plugin data under its own home folder and manifest layout.
 //@ find
@@ -896,14 +888,6 @@ process.stdout.write(`${args.host}: synced ${args.step} into ${args.fork} from $
 //|
 //|   return "";
 //| }
-//@ end
-
-//@ edit shared scripts/plugin.mjs
-//# HYDRADB_DATABASE is the canonical name; HYDRADB_TENANT_ID is its deprecated alias.
-//@ find
-//|       `Set HYDRADB_API_KEY and HYDRADB_TENANT_ID, or add one of ${PROJECT_CONFIG_FILES.join(
-//@ replace
-//|       `Set HYDRADB_API_KEY and HYDRADB_DATABASE, or add one of ${PROJECT_CONFIG_FILES.join(
 //@ end
 
 //@ edit shared scripts/plugin.mjs
@@ -2099,6 +2083,10 @@ process.stdout.write(`${args.host}: synced ${args.step} into ${args.fork} from $
 //| const chunks = [];
 //| for await (const chunk of process.stdin) chunks.push(chunk);
 //| const plan = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+//| // The shims run capture and sync in the background (scripts/lib/engine-runner.mjs); wait for
+//| // those runs after each step, as a host would before it reads what they wrote.
+//| const runnerFile = path.join(plan.root, "scripts", "lib", "engine-runner.mjs");
+//| const engineRunner = fs.existsSync(runnerFile) ? await import(pathToFileURL(runnerFile).href) : null;
 //| const spawnLog = process.env.E2E_SPAWN_LOG;
 //| const spawned = () => (fs.existsSync(spawnLog) ? fs.readFileSync(spawnLog, "utf8").split("\n").filter(Boolean) : []);
 //|
@@ -2118,6 +2106,7 @@ process.stdout.write(`${args.host}: synced ${args.step} into ${args.fork} from $
 //|   } catch (error) {
 //|     entry.error = String(error?.message || error);
 //|   }
+//|   await engineRunner?.whenIdle();
 //|   entry.spawned = spawned().slice(before);
 //|   steps.push(entry);
 //| }

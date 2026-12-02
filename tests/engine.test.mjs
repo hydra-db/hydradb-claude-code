@@ -294,3 +294,36 @@ test("the not-configured message names HYDRADB_DATABASE, not the deprecated name
   assert.match(context, /HYDRADB_DATABASE/);
   assert.doesNotMatch(context, /HYDRADB_TENANT_ID/);
 });
+
+// ---- bootstrap ---------------------------------------------------------------------------
+
+test("bootstrap points at a config file the plugin reads, and leaves the home folder alone", () => {
+  const checkout = tempDir("bootstrap");
+  fs.cpSync(ROOT, checkout, { recursive: true, filter: (source) => !/[/\\](node_modules|\.git)$/.test(source) });
+  // npm install and npm run check are not part of what is tested here.
+  const bin = tempDir("bootstrap-bin");
+  fs.writeFileSync(path.join(bin, "npm"), "#!/usr/bin/env bash\n[ \"$1\" = -v ] && echo 10.0.0\nexit 0\n", { mode: 0o755 });
+  const home = tempDir("bootstrap-home");
+  const env = { ...CLEAN_ENV, HOME: home, PATH: `${bin}${path.delimiter}${process.env.PATH}` };
+  delete env.CLAUDE_PLUGIN_DATA;
+  delete env.CLAUDE_PLUGIN_ROOT;
+  const output = execFileSync("bash", [path.join(checkout, "scripts", "bootstrap.sh")], { cwd: checkout, env, encoding: "utf8" });
+
+  const named = /export HYDRADB_PLUGIN_CONFIG="([^"]+)"/.exec(output);
+  assert.ok(named, `bootstrap must print the HYDRADB_PLUGIN_CONFIG line:\n${output}`);
+  const configPath = named[1];
+  assert.ok(path.isAbsolute(configPath) && fs.existsSync(configPath), `${configPath} must exist`);
+  assert.deepEqual(fs.readdirSync(home), [], "bootstrap must not write into the home folder");
+
+  const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+  fs.writeFileSync(configPath, JSON.stringify({ ...config, apiKey: "test-key", tenantId: "test-db" }));
+  const status = JSON.parse(
+    execFileSync(process.execPath, [path.join(checkout, "scripts", "plugin.mjs"), "doctor", "--json"], {
+      cwd: tempDir("bootstrap-ws"),
+      env: { ...CLEAN_ENV, HOME: home, HYDRADB_PLUGIN_CONFIG: configPath },
+      encoding: "utf8"
+    })
+  );
+  assert.equal(status.configured, true, JSON.stringify(status.errors));
+  assert.ok(status.configSources.includes(configPath));
+});
