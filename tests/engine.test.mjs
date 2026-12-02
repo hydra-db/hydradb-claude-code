@@ -94,3 +94,87 @@ test("after one connection failure the other calls in the same process fail at o
   await assert.rejects(wrapper.context.ingest({ memories: [{ text: "x" }] }), /ECONNREFUSED/);
   assert.equal(calls, 1, "only the first call goes to the network");
 });
+
+// ---- the engine runner the JS-shim hosts use -----------------------------------------------
+
+const runnerModule = () => import(pathToFileURL(path.join(ROOT, "scripts/lib/engine-runner.mjs")).href);
+
+/** A stand-in for scripts/run-plugin.sh: logs its start and end, sleeps FAKE_SLEEP, echoes stdin. */
+function fakeRunner() {
+  const dir = tempDir("runner");
+  const script = path.join(dir, "run-plugin.sh");
+  fs.writeFileSync(
+    script,
+    [
+      "#!/usr/bin/env bash",
+      'input="$(cat)"',
+      'echo "start $1 $input" >> "$FAKE_LOG"',
+      'sleep "${FAKE_SLEEP:-0}"',
+      'echo "end $1 $input" >> "$FAKE_LOG"',
+      'printf \'{"hookSpecificOutput":{"additionalContext":"ctx for %s"}}\\n\' "$input"'
+    ].join("\n"),
+    { mode: 0o755 }
+  );
+  return { script, log: path.join(dir, "log.txt") };
+}
+
+const readLog = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n") : []);
+
+test("an awaited engine run does not block the host's event loop", async () => {
+  const { createEngineRunner } = await runnerModule();
+  const fake = fakeRunner();
+  const runner = createEngineRunner({ runner: fake.script, env: () => ({ ...CLEAN_ENV, FAKE_LOG: fake.log, FAKE_SLEEP: "1" }) });
+  let ticks = 0;
+  const timer = setInterval(() => (ticks += 1), 50);
+  const out = await runner.run("user-prompt-submit", "q1", { lane: "turn:a" });
+  clearInterval(timer);
+  assert.match(out, /ctx for q1/);
+  assert.ok(ticks >= 10, `the event loop ran ${ticks} times during a 1 s engine run`);
+});
+
+test("a background engine run returns at once and finishes on its own", async () => {
+  const { createEngineRunner, whenIdle } = await runnerModule();
+  const fake = fakeRunner();
+  const runner = createEngineRunner({ runner: fake.script, env: () => ({ ...CLEAN_ENV, FAKE_LOG: fake.log, FAKE_SLEEP: "1" }) });
+  const started = Date.now();
+  runner.start("stop", "turn-1", { lane: "turn:a" });
+  assert.ok(Date.now() - started < 100, "start() must not wait for the engine");
+  await whenIdle();
+  assert.deepEqual(readLog(fake.log), ["start stop turn-1", "end stop turn-1"]);
+});
+
+test("runs in one lane happen one at a time, in the order they were asked for", async () => {
+  const { createEngineRunner, whenIdle } = await runnerModule();
+  const fake = fakeRunner();
+  const runner = createEngineRunner({ runner: fake.script, env: () => ({ ...CLEAN_ENV, FAKE_LOG: fake.log, FAKE_SLEEP: "0.3" }) });
+  runner.start("stop", "turn-1", { lane: "turn:a" });
+  const recall = runner.run("user-prompt-submit", "turn-2", { lane: "turn:a" });
+  runner.start("stop", "turn-2", { lane: "turn:a" });
+  assert.match(await recall, /ctx for turn-2/);
+  await whenIdle();
+  assert.deepEqual(readLog(fake.log), [
+    "start stop turn-1",
+    "end stop turn-1",
+    "start user-prompt-submit turn-2",
+    "end user-prompt-submit turn-2",
+    "start stop turn-2",
+    "end stop turn-2"
+  ]);
+});
+
+test("an engine run that outlives its budget is stopped and yields no output", async () => {
+  const { createEngineRunner, whenIdle } = await runnerModule();
+  const fake = fakeRunner();
+  const runner = createEngineRunner({
+    runner: fake.script,
+    env: () => ({ ...CLEAN_ENV, FAKE_LOG: fake.log, FAKE_SLEEP: "5" }),
+    recallTimeoutMs: 300,
+    backgroundTimeoutMs: 300
+  });
+  const started = Date.now();
+  assert.equal(await runner.run("user-prompt-submit", "slow", { lane: "turn:b" }), "");
+  runner.start("stop", "slow", { lane: "turn:b" });
+  await whenIdle();
+  assert.ok(Date.now() - started < 3000, `the runs took ${Date.now() - started} ms`);
+  assert.ok(!readLog(fake.log).some((line) => line.startsWith("end")), "the stopped runs never finished");
+});
