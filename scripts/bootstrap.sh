@@ -56,11 +56,14 @@ printf "\n%s\n" "── Configuration ──"
 CONFIG_PATH="$PROJECT_ROOT/config.json"
 if [ ! -f "$CONFIG_PATH" ]; then
   cp config.example.json "$CONFIG_PATH"
-  chmod 600 "$CONFIG_PATH"
   info "Created $CONFIG_PATH from config.example.json"
 else
   info "$CONFIG_PATH already exists - skipping"
 fi
+# The file holds the API key: only its owner may read it, also when it is from an earlier run.
+chmod 600 "$CONFIG_PATH"
+# Single-quoted for the shell, so a path with spaces, $ or ` is pasted as plain text.
+QUOTED_CONFIG_PATH="'${CONFIG_PATH//\'/\'\\\'\'}'"
 
 # ── Syntax check ───────────────────────────────────────────────────────────────
 
@@ -82,7 +85,7 @@ echo "       export HYDRADB_DATABASE=\"your-database\""
 echo "       export HYDRADB_COLLECTION=\"your-collection\"   # optional"
 echo ""
 echo "  2. Or put your values in the config file and point the plugin at it:"
-echo "       export HYDRADB_PLUGIN_CONFIG=\"${CONFIG_PATH}\""
+echo "       export HYDRADB_PLUGIN_CONFIG=${QUOTED_CONFIG_PATH}"
 echo ""
 echo "  3. Install the plugin in Claude Code:"
 echo "       /plugin marketplace add ${PROJECT_ROOT}"

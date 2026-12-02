@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -108,7 +109,25 @@ export async function ensureDataDir(dataDir) {
   await fs.mkdir(dataDir, { recursive: true });
 }
 
+// What each state object held when readState returned it. writeState sends only the sessions,
+// files and fields its writer changed since then; everything else keeps the value on disk, so a
+// hook that loaded the state earlier cannot put back an older copy of another session's turns,
+// retry queue or file digest.
+const loadedSnapshots = new WeakMap();
+
+function snapshotOf(state) {
+  const entries = (value) => new Map(Object.entries(value || {}).map(([key, entry]) => [key, JSON.stringify(entry)]));
+  const { sessions, files, ...fields } = state;
+  return { sessions: entries(sessions), files: entries(files), fields: entries(fields) };
+}
+
 export async function readState(dataDir) {
+  const state = await readStateFile(dataDir);
+  loadedSnapshots.set(state, snapshotOf(state));
+  return state;
+}
+
+async function readStateFile(dataDir) {
   await ensureDataDir(dataDir);
   const statePath = path.join(dataDir, "state.json");
 
@@ -143,79 +162,148 @@ export async function writeState(dataDir, state, { removedFilePaths = [] } = {})
   await withStateLock(statePath, () => mergeAndWrite(dataDir, statePath, state, removedFilePaths));
 }
 
-// How long a writer waits for another writer's lock before it writes without one, and how old a
-// lock must be before it counts as left behind by a writer that died. A write takes milliseconds.
-const LOCK_WAIT_MS = 10000;
-const LOCK_STALE_MS = 30000;
+// A write takes milliseconds, so a lock this old belongs to a writer that died or hung. A waiter
+// waits longer than that, so it takes over a dead writer's lock before it gives up.
+const LOCK_STALE_MS = 10000;
+const LOCK_WAIT_MS = 15000;
 
 // Parallel sessions (two terminals, a hook and a command) write state.json at the same time.
 // writeState reads the file, merges, and renames a new file over it; without a lock, a writer
 // that read before another writer's rename replaces that write, and its turns are lost. The lock
-// is a file created with O_EXCL next to state.json, so it also works between processes.
+// is a file created with O_EXCL next to state.json that holds its owner's pid and a random token,
+// so it works between processes and only its owner removes it.
 async function withStateLock(statePath, write) {
   const lockPath = `${statePath}.lock`;
+  const token = `${process.pid}:${crypto.randomUUID()}`;
   const deadline = Date.now() + LOCK_WAIT_MS;
-  let lock = null;
-  while (!lock) {
+  let locked = false;
+  while (!locked) {
     try {
-      lock = await fs.open(lockPath, "wx");
+      await fs.writeFile(lockPath, token, { flag: "wx" });
+      locked = true;
+      break;
     } catch (error) {
       if (error?.code !== "EEXIST") {
-        break; // the folder does not allow a lock file; write as before
+        break; // the folder does not allow a lock file at all; write as before
       }
-      const stat = await fs.stat(lockPath).catch(() => null);
-      if (stat && Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
-        await fs.rm(lockPath, { force: true });
-        continue;
-      }
-      if (Date.now() > deadline) {
-        break; // never block a hook for longer than this; write as before
-      }
-      await sleep(5 + Math.floor(Math.random() * 20));
     }
+    if (await removeAbandonedLock(lockPath)) {
+      continue;
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`state.json is locked by another HydraDB process (${lockPath}); this update was not saved`);
+    }
+    await sleep(5 + Math.floor(Math.random() * 20));
   }
   try {
     return await write();
   } finally {
-    if (lock) {
-      await lock.close();
-      await fs.rm(lockPath, { force: true });
+    if (locked) {
+      await removeIfOwned(lockPath, token);
     }
   }
 }
 
-async function mergeAndWrite(dataDir, statePath, state, removedFilePaths) {
-  const current = await readState(dataDir);
-  const sessionIds = new Set([
-    ...Object.keys(current.sessions || {}),
-    ...Object.keys(state.sessions || {})
-  ]);
-  const sessions = Object.fromEntries(
-    [...sessionIds].map((sessionId) => {
-      const previous = current.sessions?.[sessionId] || {};
-      const next = state.sessions?.[sessionId] || {};
-      return [sessionId, mergeSession(previous, next)];
-    })
-  );
+async function readLock(lockPath) {
+  try {
+    return await fs.readFile(lockPath, "utf8");
+  } catch {
+    return null;
+  }
+}
 
-  const files = {
-    ...(current.files || {}),
-    ...(state.files || {})
-  };
+async function removeIfOwned(lockPath, token) {
+  if ((await readLock(lockPath)) === token) {
+    await fs.rm(lockPath, { force: true });
+  }
+}
+
+function ownerIsGone(owner) {
+  const pid = Number.parseInt(String(owner).split(":")[0], 10);
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return error?.code === "ESRCH";
+  }
+}
+
+// Remove the lock when its owner process is gone or it is older than LOCK_STALE_MS. Only one
+// waiter does this at a time (it holds `<lock>.takeover`), and it removes the lock only if it
+// still holds the same owner it judged, so it never removes a lock another waiter just took.
+async function removeAbandonedLock(lockPath) {
+  const owner = await readLock(lockPath);
+  if (owner === null) {
+    return true; // released meanwhile; try again at once
+  }
+  const stat = await fs.stat(lockPath).catch(() => null);
+  const stale = stat ? Date.now() - stat.mtimeMs > LOCK_STALE_MS : false;
+  if (!stale && !ownerIsGone(owner)) {
+    return false;
+  }
+  const takeoverPath = `${lockPath}.takeover`;
+  try {
+    await fs.writeFile(takeoverPath, owner, { flag: "wx" });
+  } catch {
+    // Another waiter is taking it over. A takeover file is left only by a waiter that died.
+    const takeover = await fs.stat(takeoverPath).catch(() => null);
+    if (takeover && Date.now() - takeover.mtimeMs > LOCK_STALE_MS) {
+      await fs.rm(takeoverPath, { force: true });
+    }
+    return false;
+  }
+  try {
+    if ((await readLock(lockPath)) === owner) {
+      await fs.rm(lockPath, { force: true });
+    }
+  } finally {
+    await fs.rm(takeoverPath, { force: true });
+  }
+  return true;
+}
+
+async function mergeAndWrite(dataDir, statePath, state, removedFilePaths) {
+  const current = await readStateFile(dataDir);
+  // A state object that did not come from readState counts as changed everywhere.
+  const loaded = loadedSnapshots.get(state);
+  const changed = (kind, key, value) => !loaded || loaded[kind].get(key) !== JSON.stringify(value);
+
+  const sessions = { ...(current.sessions || {}) };
+  for (const [sessionId, next] of Object.entries(state.sessions || {})) {
+    if (!(sessionId in sessions)) {
+      sessions[sessionId] = mergeSession({}, next);
+    } else if (changed("sessions", sessionId, next)) {
+      sessions[sessionId] = mergeSession(sessions[sessionId], next);
+    }
+  }
+
+  const files = { ...(current.files || {}) };
+  for (const [filePath, entry] of Object.entries(state.files || {})) {
+    if (!(filePath in files) || changed("files", filePath, entry)) {
+      files[filePath] = entry;
+    }
+  }
   for (const filePath of removedFilePaths) {
     delete files[filePath];
   }
 
-  const next = {
-    ...cloneDefaultState(),
-    ...current,
-    ...state,
-    files,
-    sessions,
-    lastSessionId: state.lastSessionId || current.lastSessionId || ""
-  };
+  const next = { ...cloneDefaultState(), ...current };
+  const { sessions: _sessions, files: _files, ...fields } = state;
+  for (const [key, value] of Object.entries(fields)) {
+    if (changed("fields", key, value)) {
+      next[key] = value;
+    }
+  }
+  next.files = files;
+  next.sessions = sessions;
+  next.lastSessionId = next.lastSessionId || "";
 
   const tempPath = `${statePath}.${process.pid}.${Date.now()}.tmp`;
   await fs.writeFile(tempPath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
   await fs.rename(tempPath, statePath);
+  // What this writer just saved is its new baseline.
+  loadedSnapshots.set(state, snapshotOf(state));
 }

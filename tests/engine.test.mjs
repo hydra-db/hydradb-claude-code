@@ -179,6 +179,33 @@ test("an engine run that outlives its budget is stopped and yields no output", a
   assert.ok(!readLog(fake.log).some((line) => line.startsWith("end")), "the stopped runs never finished");
 });
 
+test("a recall's time limit includes the time it waits behind a capture", async () => {
+  const { createEngineRunner, whenIdle } = await runnerModule();
+  const fake = fakeRunner();
+  const runner = createEngineRunner({
+    runner: fake.script,
+    env: () => ({ ...CLEAN_ENV, FAKE_LOG: fake.log, FAKE_SLEEP: "2" }),
+    recallTimeoutMs: 300
+  });
+  runner.start("stop", "turn-1", { lane: "turn:c" });
+  const started = Date.now();
+  assert.equal(await runner.run("user-prompt-submit", "turn-2", { lane: "turn:c" }), "");
+  assert.ok(Date.now() - started < 1000, `recall answered after ${Date.now() - started} ms`);
+  await whenIdle();
+  assert.deepEqual(readLog(fake.log), ["start stop turn-1", "end stop turn-1"], "the expired recall never started");
+});
+
+test("background runs with no lane start at once", async () => {
+  const { createEngineRunner, whenIdle } = await runnerModule();
+  const fake = fakeRunner();
+  const runner = createEngineRunner({ runner: fake.script, env: () => ({ ...CLEAN_ENV, FAKE_LOG: fake.log, FAKE_SLEEP: "0.6" }) });
+  const started = Date.now();
+  runner.start("post-tool-use", "a.md");
+  runner.start("post-tool-use", "b.md");
+  await whenIdle();
+  assert.ok(Date.now() - started < 1100, `two 0.6 s runs took ${Date.now() - started} ms`);
+});
+
 // ---- parallel sessions -------------------------------------------------------------------
 
 test("parallel writers to state.json lose no session's turns", async () => {
@@ -214,6 +241,43 @@ test("parallel writers to state.json lose no session's turns", async () => {
   assert.ok(!fs.existsSync(path.join(dataDir, "state.json.lock")), "the lock is released");
 });
 
+test("a writer that read the state earlier does not put back another session's data or an older file digest", async () => {
+  const { readState, writeState } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/state.mjs")).href);
+  const dataDir = tempDir("stale");
+  const seed = await readState(dataDir);
+  seed.sessions.A = { pendingCaptures: [], turns: [] };
+  seed.files["/w/doc.md"] = { digest: "old", relPath: "doc.md" };
+  await writeState(dataDir, seed);
+
+  const slow = await readState(dataDir); // a hook that started earlier, for session B
+  const fast = await readState(dataDir); // session A's stop, and a sync of doc.md
+  fast.sessions.A.pendingCaptures = [{ sourceId: "turn-1" }];
+  fast.files["/w/doc.md"] = { digest: "new", relPath: "doc.md" };
+  await writeState(dataDir, fast);
+  slow.sessions.B = { turns: [{ user: "b" }], turnsUpdatedAt: new Date().toISOString() };
+  await writeState(dataDir, slow);
+
+  const state = JSON.parse(fs.readFileSync(path.join(dataDir, "state.json"), "utf8"));
+  assert.deepEqual(state.sessions.A.pendingCaptures, [{ sourceId: "turn-1" }]);
+  assert.equal(state.files["/w/doc.md"].digest, "new");
+  assert.equal(state.sessions.B.turns.length, 1);
+});
+
+test("a lock left by a process that exited is taken over at once", async () => {
+  const { readState, writeState } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/state.mjs")).href);
+  const dataDir = tempDir("dead-lock");
+  const gone = spawn(process.execPath, ["-e", ""]);
+  await new Promise((resolve) => gone.on("close", resolve));
+  fs.writeFileSync(path.join(dataDir, "state.json.lock"), `${gone.pid}:left-behind`);
+  const state = await readState(dataDir);
+  state.lastSessionId = "after-crash";
+  const started = Date.now();
+  await writeState(dataDir, state);
+  assert.ok(Date.now() - started < 1000, `the write waited ${Date.now() - started} ms`);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dataDir, "state.json"), "utf8")).lastSessionId, "after-crash");
+  assert.ok(!fs.existsSync(path.join(dataDir, "state.json.lock")));
+});
+
 // ---- secret redaction --------------------------------------------------------------------
 
 // Built at run time so the source holds no complete credential.
@@ -241,7 +305,14 @@ const SECRETS = {
   "AWS access key": ["", join("AKIA", "IOSFODNN7EXAMPLE")],
   "GitHub classic token": ["", join("ghp_", "R7xK2mQ9vL4nT8wB3cF6hJ1pS5dG0aZ2yE4u")],
   "JWT bearer": ["Authorization: Bearer ", join("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.", "eyJzdWIiOiIxMjM0NTY3ODkwIn0.", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c")],
-  "private key": [join("-----BEGIN ", "RSA PRIVATE KEY-----\n"), "MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7MhgHcTz6sE2I2yPB", join("\n-----END ", "RSA PRIVATE KEY-----")]
+  "private key": [join("-----BEGIN ", "RSA PRIVATE KEY-----\n"), "MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7MhgHcTz6sE2I2yPB", join("\n-----END ", "RSA PRIVATE KEY-----")],
+  "quoted passphrase with spaces": ['{"db_password": "', "correct horse battery staple", '"}'],
+  "quoted password with a comma": ['{"db_password":"', "horse,battery", '"}'],
+  "short Basic header": ["Authorization: Basic ", "dXNlcjpwYXNz"],
+  "lowercase basic header": ["authorization: basic ", "YWRtaW46aHVudGVyMnBhc3N3b3Jk"],
+  "URL password with no user name": ["redis://:", "hunter2pass", "@cache.internal:6379/0"],
+  "Stripe webhook secret": ["", join("whsec_", "0123456789abcdef0123456789abcdef")],
+  "AWS-shaped key with no name": ["key ", join("Zq4vR8tY/I6oP0aS3dF7", "+H1jK5lX9cV2bN6mQ8wE")]
 };
 
 test("redaction removes every common secret shape before text leaves the machine", async () => {
@@ -267,11 +338,82 @@ test("redaction keeps ordinary coding text", async () => {
     "const tokenizer = createTokenizer(); const author = 'Jonathan Smith';",
     "set HYDRADB_API_KEY in your shell, then run /hydradb:status",
     "useCallbackWithDependencyTrackingAndMemoizationSupport is a long name",
-    "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU= is the integrity value"
+    "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU= is the integrity value",
+    "INTEGRITY=sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+    "accessToken: string;",
+    "const accessToken = process.env.OAUTH_ACCESS_TOKEN;",
+    "const token = await getAccessToken(user);",
+    "password: ${DB_PASSWORD}",
+    "db_password: DB_PASSWORD_FROM_VAULT",
+    "DB_PASSWORD=\nDB_HOST=db.internal",
+    "see src/platform/clients/GraphQLv2/HTTPClientFactory.ts",
+    "download https://cdn.example.com/releases/v2.3.1/MyAppInstaller-Setup-2.3.1-x64-Release.exe"
   ];
   for (const text of ordinary) {
     assert.equal(redactSecrets(text), text);
   }
+});
+
+test("redaction stays fast on long runs of name characters", async () => {
+  const { redactSecrets } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/sanitize.mjs")).href);
+  const started = Date.now();
+  redactSecrets(`${"a-".repeat(100000)}\n${"x.".repeat(100000)}`);
+  assert.ok(Date.now() - started < 2000, `redaction took ${Date.now() - started} ms`);
+});
+
+test("a reply whose ignore marker redaction removes is still not saved", async () => {
+  const dataDir = tempDir("marker-data");
+  const workspace = tempDir("marker-ws");
+  const env = {
+    HYDRADB_API_KEY: "test-key",
+    HYDRADB_DATABASE: "test-db",
+    HYDRADB_BASE_URL: `http://127.0.0.1:${await closedPort()}`,
+    CLAUDE_PLUGIN_DATA: dataDir
+  };
+  await runHook("user-prompt-submit", { env, cwd: workspace, stdin: JSON.stringify({ session_id: "m", prompt: "make me a throwaway service token" }) });
+  await runHook("stop", {
+    env,
+    cwd: workspace,
+    stdin: JSON.stringify({ session_id: "m", last_assistant_message: "Use SERVICE_TOKEN=hydra-ignore-4f9a2c71 for the test." })
+  });
+  const state = JSON.parse(fs.readFileSync(path.join(dataDir, "state.json"), "utf8"));
+  assert.equal(state.sessions.m.turns?.length ?? 0, 0);
+});
+
+test("workspace sync uploads a file again when redaction would now change its stored text", async () => {
+  const { syncWorkspace } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/workspace-sync.mjs")).href);
+  const crypto = await import("node:crypto");
+  const project = tempDir("resync");
+  const content = `# Deploy\n\nSLACK_WEBHOOK=${join("https://hooks.slack.com/services/", "T0A1B2C3D/B4E5F6G7H/", "Zx9Yw8Vu7Ts6Rq5Po4Nm3Lk2")}\n`;
+  const plain = "# Notes\n\nNothing secret here.\n";
+  fs.writeFileSync(path.join(project, "deploy.md"), content);
+  fs.writeFileSync(path.join(project, "notes.md"), plain);
+  const sha = (text) => crypto.createHash("sha256").update(text).digest("hex");
+  // Both files were synced by an older version, which tracked the digest of the file text.
+  const tracked = (file, text) => ({ digest: sha(text.trim()), relPath: file, target: "memory", chunkCount: 1, syncedAt: "2026-11-01T00:00:00.000Z" });
+  const state = {
+    files: { [path.join(project, "deploy.md")]: tracked("deploy.md", content), [path.join(project, "notes.md")]: tracked("notes.md", plain) },
+    sessions: {},
+    lastSessionId: "",
+    lastRecall: null
+  };
+  const uploaded = [];
+  const accept = (key) => async (batch) => {
+    uploaded.push(...(batch || []).map((item) => item.title || item.relPath || item[key]));
+    return { acceptedIds: (batch || []).map((item) => item[key]).filter(Boolean), failedIds: [] };
+  };
+  await syncWorkspace({
+    client: { tenantId: "db", subTenantId: "", addMemories: accept("source_id"), uploadKnowledge: accept("id"), deleteKnowledge: async () => {}, deleteMemories: async () => {} },
+    config: {
+      includeGlobs: ["**/*.md"], excludeGlobs: [], maxFileSizeBytes: 1e6, maxFilesPerSync: 25, maxMemoryCharsPerChunk: 1e6,
+      maxMemoryChunksPerFile: 1, ingestionMode: "memory", writeTimeoutMs: 15000, userName: "", workspaceMemoryCustomInstructions: ""
+    },
+    projectRoot: project,
+    workspaceName: "resync",
+    state
+  });
+  assert.equal(uploaded.length, 1, `uploaded: ${JSON.stringify(uploaded)}`);
+  assert.match(JSON.stringify(uploaded), /deploy\.md/);
 });
 
 // ---- configuration from the environment only -----------------------------------------------
@@ -298,7 +440,8 @@ test("the not-configured message names HYDRADB_DATABASE, not the deprecated name
 // ---- bootstrap ---------------------------------------------------------------------------
 
 test("bootstrap points at a config file the plugin reads, and leaves the home folder alone", () => {
-  const checkout = tempDir("bootstrap");
+  // A folder name with a space, a quote and a command substitution must be printed as plain text.
+  const checkout = path.join(tempDir("bootstrap"), "it's a $(touch injected) checkout");
   fs.cpSync(ROOT, checkout, { recursive: true, filter: (source) => !/[/\\](node_modules|\.git)$/.test(source) });
   // npm install and npm run check are not part of what is tested here.
   const bin = tempDir("bootstrap-bin");
@@ -307,12 +450,17 @@ test("bootstrap points at a config file the plugin reads, and leaves the home fo
   const env = { ...CLEAN_ENV, HOME: home, PATH: `${bin}${path.delimiter}${process.env.PATH}` };
   delete env.CLAUDE_PLUGIN_DATA;
   delete env.CLAUDE_PLUGIN_ROOT;
+  // A config.json from an earlier run that others can read.
+  fs.writeFileSync(path.join(checkout, "config.json"), fs.readFileSync(path.join(checkout, "config.example.json")), { mode: 0o644 });
   const output = execFileSync("bash", [path.join(checkout, "scripts", "bootstrap.sh")], { cwd: checkout, env, encoding: "utf8" });
 
-  const named = /export HYDRADB_PLUGIN_CONFIG="([^"]+)"/.exec(output);
-  assert.ok(named, `bootstrap must print the HYDRADB_PLUGIN_CONFIG line:\n${output}`);
-  const configPath = named[1];
-  assert.ok(path.isAbsolute(configPath) && fs.existsSync(configPath), `${configPath} must exist`);
+  const line = /^\s*(export HYDRADB_PLUGIN_CONFIG=.*)$/m.exec(output);
+  assert.ok(line, `bootstrap must print the HYDRADB_PLUGIN_CONFIG line:\n${output}`);
+  const shellCwd = tempDir("bootstrap-paste");
+  const configPath = execFileSync("bash", ["-c", `${line[1]}; printf %s "$HYDRADB_PLUGIN_CONFIG"`], { cwd: shellCwd, encoding: "utf8" });
+  assert.equal(configPath, path.join(checkout, "config.json"), "pasting the line sets the exact path");
+  assert.deepEqual(fs.readdirSync(shellCwd), [], "pasting the line runs nothing");
+  assert.equal(fs.statSync(configPath).mode & 0o777, 0o600, "only the owner can read the config file");
   assert.deepEqual(fs.readdirSync(home), [], "bootstrap must not write into the home folder");
 
   const config = JSON.parse(fs.readFileSync(configPath, "utf8"));

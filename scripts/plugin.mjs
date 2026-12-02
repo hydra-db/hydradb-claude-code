@@ -569,12 +569,15 @@ async function handleStop() {
   const sessionId = input.session_id || "unknown";
   const session = currentSessionState(state, sessionId);
   const userPrompt = typeof session.pendingPrompt === "string" ? session.pendingPrompt.trim() : "";
-  const assistantText = redactSecrets(extractVisibleText(input.last_assistant_message)).trim();
+  const rawAssistantText = extractVisibleText(input.last_assistant_message);
+  const assistantText = redactSecrets(rawAssistantText).trim();
   const now = new Date().toISOString();
+  // The marker is looked for in the reply before redaction: redaction can remove it (for example
+  // from `API_TOKEN=hydra-ignore-...`), and the turn must still be skipped.
   const hasIgnoreMarker = Boolean(
     configResult.config.ignoreMarker &&
       (userPrompt.includes(configResult.config.ignoreMarker) ||
-        assistantText.includes(configResult.config.ignoreMarker))
+        rawAssistantText.includes(configResult.config.ignoreMarker))
   );
 
   session.pendingPrompt = "";

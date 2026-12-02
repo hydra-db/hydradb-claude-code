@@ -10,6 +10,8 @@
 // Runs that share a lane happen one at a time, in the order they were asked for. One session's
 // recall and capture share a lane, so a capture never reads the next turn's prompt and two
 // captures of one session never reach the API out of order. Other sessions are not held up.
+// A run with no lane (workspace sync) starts at once, so no work waits only in this process's
+// memory, where a host that exits would drop it.
 
 import { spawn } from "node:child_process";
 import path from "node:path";
@@ -96,6 +98,12 @@ export function createEngineRunner({
   const lanes = new Map();
 
   function enqueue(lane, task) {
+    if (lane == null) {
+      const done = task();
+      pending.add(done);
+      done.finally(() => pending.delete(done));
+      return done;
+    }
     const previous = lanes.get(lane) ?? Promise.resolve();
     const done = previous.then(task, task);
     lanes.set(lane, done);
@@ -109,24 +117,39 @@ export function createEngineRunner({
 
   return {
     /**
-     * Run the engine and resolve with its stdout, after the runs already in `lane`.
+     * Run the engine and resolve with its stdout, after the runs already in `lane`. The time
+     * limit counts from this call, so time spent waiting behind a capture is part of it; a run
+     * whose time is up before its turn comes is not started.
      * @param {string} subcommand the engine subcommand, for example user-prompt-submit
      * @param {string} stdin the hook JSON for the engine
      * @param {{ lane?: string, env?: NodeJS.ProcessEnv }} [options]
-     * @returns {Promise<string>} stdout, or "" when the run was stopped at its time limit
+     * @returns {Promise<string>} stdout, or "" when the time limit was reached
      */
-    run(subcommand, stdin, { lane = "default", env: runEnv } = {}) {
-      return enqueue(lane, () => spawnEngine(runner, subcommand, stdin, runEnv ?? env(), recallTimeoutMs, false));
+    run(subcommand, stdin, { lane, env: runEnv } = {}) {
+      const deadline = Date.now() + recallTimeoutMs;
+      const runEnvironment = runEnv ?? env();
+      const queued = enqueue(lane, () => {
+        const remaining = deadline - Date.now();
+        return remaining > 0 ? spawnEngine(runner, subcommand, stdin, runEnvironment, remaining, false) : Promise.resolve("");
+      });
+      let timer;
+      const timeUp = new Promise((resolve) => {
+        timer = setTimeout(() => resolve(""), recallTimeoutMs);
+        timer.unref();
+      });
+      return Promise.race([queued, timeUp]).finally(() => clearTimeout(timer));
     },
 
     /**
-     * Start the engine in the background, after the runs already in `lane`, and return at once.
+     * Start the engine in the background, after the runs already in `lane` (at once when there
+     * is no lane), and return at once.
      * @param {string} subcommand the engine subcommand, for example stop
      * @param {string} stdin the hook JSON for the engine
      * @param {{ lane?: string, env?: NodeJS.ProcessEnv }} [options]
      */
-    start(subcommand, stdin, { lane = "default", env: runEnv } = {}) {
-      enqueue(lane, () => spawnEngine(runner, subcommand, stdin, runEnv ?? env(), backgroundTimeoutMs, true));
+    start(subcommand, stdin, { lane, env: runEnv } = {}) {
+      const runEnvironment = runEnv ?? env();
+      enqueue(lane, () => spawnEngine(runner, subcommand, stdin, runEnvironment, backgroundTimeoutMs, true));
     }
   };
 }

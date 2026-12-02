@@ -1,8 +1,22 @@
 // Names whose value is a credential when they are assigned in .env files, shell, YAML, JSON or
 // code: AWS_SECRET_ACCESS_KEY=..., "db_password": "...", MY_SERVICE_TOKEN: ... The credential
-// word ends the name, so `tokenizer = ...` and `password_policy: ...` are not matched.
+// word ends the name, so `tokenizer = ...` and `password_policy: ...` are not matched. The name
+// length is bounded so a long run of name characters cannot make the scan quadratic.
 const CREDENTIAL_NAME =
-  "[A-Za-z0-9_.-]*(?:secret|token|passw(?:or)?d|pwd|api[_-]?key|access[_-]?key|private[_-]?key|credentials?)";
+  "[A-Za-z0-9_.-]{0,64}(?:secret|token|passw(?:or)?d|pwd|api[_-]?key|access[_-]?key|private[_-]?key|credentials?)";
+
+// An assigned value: a whole quoted string (spaces and punctuation included), or a bare word.
+const QUOTED_VALUE = String.raw`"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'`;
+
+// Values that only point at a secret, or show its shape, and stay readable: ${VAR}, $VAR, <key>,
+// {{ secret }}, your-api-key, xxxx, ***, process.env.X, secrets.X, a function call, an
+// UPPER_CASE variable name, or a TypeScript type (`accessToken: string`).
+const REFERENCE_VALUE =
+  /^(?:$|\[REDACTED|\$\{|\$\(|\$[A-Za-z_]|<|\{\{|%[A-Za-z_]|your[-_ ]|x{4}|\*{3}|\.{3}|(?:process\.env|import\.meta\.env|os\.environ|os\.getenv|env|ENV|secrets|vars|System\.getenv)\b|[A-Za-z_$][\w$.]*\(|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$|(?:string|number|boolean|any|unknown|undefined|null|never)$)/i;
+
+function isReference(value) {
+  return REFERENCE_VALUE.test(value.replace(/^["']|["']$/g, "").trim());
+}
 
 const SECRET_PATTERNS = [
   { label: "anthropic", regex: /\bsk-ant-[A-Za-z0-9_-]{16,}\b/g },
@@ -16,12 +30,13 @@ const SECRET_PATTERNS = [
   {
     // An AWS secret access key is 40 base64 characters; it is found by the word before it.
     label: "aws-secret-key",
-    regex: /(\b(?:aws[_-]?)?secret(?:[_-]?access)?(?:[_-]?key)?\b["']?\s*[:=]?\s*["']?)[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+=])/gi,
+    regex: /(\b(?:aws[_-]?)?secret(?:[_-]?access)?(?:[_-]?key)?\b["']?[ \t]*[:=]?[ \t]*["']?)[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+=])/gi,
     keep: 1
   },
   { label: "slack", regex: /\bxox[abeoprs]-[A-Za-z0-9-]{10,}/g },
   { label: "slack-webhook", regex: /https:\/\/hooks\.slack\.com\/(?:services|workflows|triggers)\/[A-Za-z0-9/_-]+/g },
-  { label: "stripe", regex: /\b(?:sk|rk|whsec)_(?:live|test)_[A-Za-z0-9]{10,}\b/g },
+  { label: "stripe", regex: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}\b/g },
+  { label: "stripe", regex: /\bwhsec_[A-Za-z0-9+/=]{16,}/g },
   { label: "google-api-key", regex: /\bAIza[0-9A-Za-z_-]{35}\b/g },
   { label: "npm", regex: /\bnpm_[A-Za-z0-9]{36}\b/g },
   {
@@ -36,32 +51,44 @@ const SECRET_PATTERNS = [
     label: "bearer",
     regex: /\bBearer\s+[A-Za-z0-9._-]{20,}\b/g
   },
-  { label: "basic-auth", regex: /(\bBasic\s+)[A-Za-z0-9+/]{16,}={0,2}/g, keep: 1 },
   {
-    // The password in a URL (postgres://user:password@host); the user name stays.
+    // Any Basic credential after an Authorization header, in any letter case and length.
+    label: "basic-auth",
+    regex: /(\bauthorization\b["']?[ \t]*[:=][ \t]*["']?basic[ \t]+)[A-Za-z0-9+/]+={0,2}/gi,
+    keep: 1
+  },
+  { label: "basic-auth", regex: /(\bBasic[ \t]+)[A-Za-z0-9+/]{16,}={0,2}/g, keep: 1 },
+  {
+    // The password in a URL (postgres://user:password@host, redis://:password@host); the user
+    // name stays.
     label: "url-password",
-    regex: /(\b[a-z][a-z0-9+.-]*:\/\/[^\s:/?#@]+:)[^\s/?#@]+(?=@)/gi,
+    // The scheme is at most 32 characters, so a long run of letters and dashes is scanned once.
+    regex: /(\b[a-z][a-z0-9+.-]{0,31}:\/\/[^\s:/?#@]*:)[^\s/?#@]+(?=@)/gi,
     keep: 1
   },
   {
     label: "generic-secret",
-    regex: /\b(api[_-]?key|secret|password|token)\b\s*[:=]\s*["']?[^"'\s]{8,}["']?/gi
+    regex: new RegExp(String.raw`\b(?:api[_-]?key|secret|password|token)\b[ \t]*[:=][ \t]*(${QUOTED_VALUE}|[^"'\s]{8,})`, "gi"),
+    replace: (match, value) => (isReference(value) ? match : "[REDACTED:generic-secret]")
   },
   {
     label: "secret-value",
-    // Placeholders (${VAR}, <key>, your-api-key, xxxx) are not secrets and stay readable.
-    regex: new RegExp(
-      `(\\b${CREDENTIAL_NAME}["']?\\s*[:=]\\s*["']?)(?!\\[REDACTED|\\$\\{|\\$\\(|<|your[-_]|x{4}|\\*{3})[^\\s"',;]{6,}`,
-      "gi"
-    ),
-    keep: 1
+    regex: new RegExp(String.raw`(\b${CREDENTIAL_NAME}["']?[ \t]*[:=][ \t]*)(${QUOTED_VALUE}|[^\s"',;]{6,})`, "gi"),
+    replace: (match, name, value) => {
+      if (isReference(value)) return match;
+      const quote = /^["']/.test(value) ? value[0] : "";
+      return `${name}${quote}[REDACTED:secret-value]${quote}`;
+    }
   }
 ];
 
 // A run of 32 or more key characters that mixes upper case, lower case and digits and looks
 // random is treated as a credential even with no name next to it. Git hashes and UUIDs (no upper
-// case) and long identifiers (no digits, or too regular) stay.
-const LONG_TOKEN = /(?<![A-Za-z0-9+/_=-])[A-Za-z0-9+/_=-]{32,}(?![A-Za-z0-9+/_=-])/g;
+// case) and long identifiers (no digits, or too regular) stay. `/` splits runs, so file paths
+// and URLs are judged segment by segment; a 40-character run that contains `/` or `+` (the AWS
+// secret key shape) is judged whole.
+const LONG_TOKEN = /(?<![A-Za-z0-9+_-])[A-Za-z0-9+_-]{32,}={0,2}(?![A-Za-z0-9+_=-])/g;
+const SLASHED_KEY = /(?<![A-Za-z0-9+/=_-])(?=[A-Za-z0-9+]*[/+])[A-Za-z0-9+/]{40}(?![A-Za-z0-9+/=_-])/g;
 const MIN_TOKEN_ENTROPY = 4.3;
 
 function shannonEntropy(text) {
@@ -139,11 +166,15 @@ export function redactSecrets(text) {
     redacted = redacted.split(secret).join("[REDACTED:credential]");
   }
 
-  for (const { label, regex, keep } of SECRET_PATTERNS) {
-    redacted = redacted.replace(regex, (match, ...groups) => `${keep ? groups[keep - 1] : ""}[REDACTED:${label}]`);
+  for (const { label, regex, keep, replace } of SECRET_PATTERNS) {
+    redacted = redacted.replace(
+      regex,
+      replace ?? ((match, ...groups) => `${keep ? groups[keep - 1] : ""}[REDACTED:${label}]`)
+    );
   }
 
-  return redacted.replace(LONG_TOKEN, (token) => (looksRandom(token) ? "[REDACTED:high-entropy]" : token));
+  const unlessOrdinary = (token) => (looksRandom(token) ? "[REDACTED:high-entropy]" : token);
+  return redacted.replace(SLASHED_KEY, unlessOrdinary).replace(LONG_TOKEN, unlessOrdinary);
 }
 
 export function wasRedacted(original, redacted) {

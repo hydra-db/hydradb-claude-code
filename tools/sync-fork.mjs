@@ -362,14 +362,28 @@ function remove(root, file) {
   fs.rmSync(path.join(root, file), { force: true });
 }
 
-/** package.json text with the engine's regression tests in its check command. */
+/**
+ * package.json text with the engine's regression tests in its check command, and, when the
+ * package publishes its other tests, in its `files` too, so the check also runs from the package.
+ */
 function withEngineTests(text) {
   const pkg = JSON.parse(text);
+  let changed = false;
   const command = pkg.scripts?.check;
-  if (!command || TEST_FILES.every((file) => command.includes(file))) return text;
-  const missing = TEST_FILES.filter((file) => !command.includes(file));
-  pkg.scripts.check = `${command} && ${missing.map((file) => `node --test ${file}`).join(" && ")}`;
-  return `${JSON.stringify(pkg, null, 2)}\n`;
+  const notRun = TEST_FILES.filter((file) => command && !command.includes(file));
+  if (notRun.length) {
+    pkg.scripts.check = `${command} && ${notRun.map((file) => `node --test ${file}`).join(" && ")}`;
+    changed = true;
+  }
+  if (Array.isArray(pkg.files) && pkg.files.some((entry) => entry.startsWith("tests/"))) {
+    const notShipped = TEST_FILES.filter((file) => !pkg.files.includes(file));
+    if (notShipped.length) {
+      const at = pkg.files.findLastIndex((entry) => entry.startsWith("tests/")) + 1;
+      pkg.files.splice(at, 0, ...notShipped);
+      changed = true;
+    }
+  }
+  return changed ? `${JSON.stringify(pkg, null, 2)}\n` : text;
 }
 
 /** The fork's package.json with the e2e scripts, and the simulated tier in its check command. */
