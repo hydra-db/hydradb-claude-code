@@ -121,6 +121,16 @@ function snapshotOf(state) {
   return { sessions: entries(sessions), files: entries(files), fields: entries(fields) };
 }
 
+// State objects whose writer chose the current session (a prompt or a stop). Only these set
+// lastSessionId; a writer that merely read it (a workspace sync) keeps the value on disk.
+const sessionChosen = new WeakSet();
+
+/** Make `sessionId` the session that `ingest --session` saves when it is given no id. */
+export function selectSession(state, sessionId) {
+  state.lastSessionId = sessionId;
+  sessionChosen.add(state);
+}
+
 export async function readState(dataDir) {
   const state = await readStateFile(dataDir);
   loadedSnapshots.set(state, snapshotOf(state));
@@ -162,22 +172,68 @@ export async function writeState(dataDir, state, { removedFilePaths = [] } = {})
   await withLock(`${statePath}.lock`, STATE_LOCK, () => mergeAndWrite(dataDir, statePath, state, removedFilePaths));
 }
 
-// state.json: a write takes milliseconds, so a lock older than 10 s belongs to a writer that died
-// or hung. A waiter waits longer than that, so it takes over a dead writer's lock before it gives up.
+// A lock's owner refreshes its file time every third of `staleMs` while it works, so a lock is
+// stale only when its owner stopped (died or hung), however long the work takes. A waiter waits
+// longer than `staleMs`, so it takes over a dead owner's lock before it gives up.
+// state.json: a write takes milliseconds.
 const STATE_LOCK = { staleMs: 10000, waitMs: 15000, what: "state.json" };
-// Workspace sync: one sync uploads, deletes and records its files at a time. A sync may run for
-// the length of a host's background hook (120 s), so its lock is stale only after that.
-const SYNC_LOCK = { staleMs: 150000, waitMs: 110000, what: "workspace sync" };
+// Workspace sync: one sync uploads, deletes and records its files at a time.
+const SYNC_LOCK = { staleMs: 30000, waitMs: 35000, what: "workspace sync" };
+
+export class LockBusyError extends Error {}
 
 /**
  * Run `work` while this process holds the workspace-sync lock of `dataDir`. Two syncs that
  * overlap (a session-start sync and a file-edit sync, or two edits of one file) could otherwise
  * upload an older version last, or delete chunks the other one just uploaded. Callers read
  * state.json inside `work`, so they start from what the previous sync recorded.
+ * @param {{ waitMs?: number }} [options] how long to wait for another sync; throws LockBusyError after
  */
-export async function withWorkspaceSyncLock(dataDir, work) {
+export async function withWorkspaceSyncLock(dataDir, work, { waitMs = SYNC_LOCK.waitMs } = {}) {
   await ensureDataDir(dataDir);
-  return withLock(path.join(dataDir, "workspace-sync.lock"), SYNC_LOCK, work);
+  return withLock(path.join(dataDir, "workspace-sync.lock"), { ...SYNC_LOCK, waitMs }, work);
+}
+
+// Files edited while a sync runs wait here, and the sync that holds the lock takes them before it
+// lets go of it. An edit hook so never waits behind a long sync, and its file is not dropped.
+const PENDING_SYNC = "pending-sync.json";
+
+/** Queue `paths` for the next workspace sync. */
+export async function addPendingSyncPaths(dataDir, paths) {
+  await ensureDataDir(dataDir);
+  const file = path.join(dataDir, PENDING_SYNC);
+  await withLock(`${file}.lock`, { ...STATE_LOCK, what: PENDING_SYNC }, async () => {
+    const queued = await readPending(file);
+    await writeAtomically(file, JSON.stringify({ paths: [...new Set([...queued, ...paths])] }));
+  });
+}
+
+/** Take (and clear) the queued paths. */
+export async function takePendingSyncPaths(dataDir) {
+  await ensureDataDir(dataDir);
+  const file = path.join(dataDir, PENDING_SYNC);
+  return withLock(`${file}.lock`, { ...STATE_LOCK, what: PENDING_SYNC }, async () => {
+    const queued = await readPending(file);
+    if (queued.length) {
+      await fs.rm(file, { force: true });
+    }
+    return queued;
+  });
+}
+
+async function readPending(file) {
+  try {
+    const parsed = JSON.parse(await fs.readFile(file, "utf8"));
+    return Array.isArray(parsed?.paths) ? parsed.paths.filter((entry) => typeof entry === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+async function writeAtomically(file, text) {
+  const tempPath = `${file}.${process.pid}.${Date.now()}.tmp`;
+  await fs.writeFile(tempPath, text, "utf8");
+  await fs.rename(tempPath, file);
 }
 
 // Parallel sessions (two terminals, a hook and a command) write state.json at the same time.
@@ -201,15 +257,25 @@ async function withLock(lockPath, { staleMs, waitMs, what }, work) {
     }
     const removed = await removeAbandonedLock(lockPath, staleMs);
     if (Date.now() > deadline) {
-      throw new Error(`${what} is locked by another HydraDB process (${lockPath}); this update was not saved`);
+      throw new LockBusyError(`${what} is locked by another HydraDB process (${lockPath}); this update was not saved`);
     }
     if (!removed) {
       await sleep(5 + Math.floor(Math.random() * 20));
     }
   }
+  // Keep the lock fresh while the work runs.
+  const lease = locked
+    ? setInterval(() => {
+        readLock(lockPath)
+          .then((owner) => (owner === token ? fs.utimes(lockPath, new Date(), new Date()) : undefined))
+          .catch(() => {});
+      }, Math.max(1000, Math.floor(staleMs / 3)))
+    : null;
+  lease?.unref();
   try {
     return await work();
   } finally {
+    if (lease) clearInterval(lease);
     if (locked) {
       await removeIfOwned(lockPath, token);
     }
@@ -324,8 +390,11 @@ async function mergeAndWrite(dataDir, statePath, state, removedFilePaths) {
   }
   next.files = files;
   next.sessions = sessions;
-  // The session of the latest hook to write, as before: a writer that names one always sets it.
-  next.lastSessionId = state.lastSessionId || next.lastSessionId || "";
+  // The session a prompt or a stop chose; a writer that did not choose one keeps the disk value.
+  if (sessionChosen.has(state)) {
+    next.lastSessionId = state.lastSessionId || "";
+  }
+  next.lastSessionId = next.lastSessionId || "";
 
   const tempPath = `${statePath}.${process.pid}.${Date.now()}.tmp`;
   await fs.writeFile(tempPath, `${JSON.stringify(next, null, 2)}\n`, "utf8");

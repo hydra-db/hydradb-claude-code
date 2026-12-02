@@ -472,11 +472,6 @@ export async function syncWorkspace({
   for (const filePath of filesToCheck) {
     summary.scanned += 1;
     scannedPaths.add(filePath);
-    // A full batch defers the remaining files to the next sync. They still count as seen, so the
-    // deletion pass below does not take a file that still exists for a deleted one.
-    if (staged.length >= config.maxFilesPerSync) {
-      continue;
-    }
 
     try {
       const details = await candidateSummary(filePath, projectRoot, config);
@@ -493,6 +488,15 @@ export async function syncWorkspace({
       if (!force && previous && previous.digest === details.digest) {
         summary.skipped += 1;
         summary.skippedFiles.push({ path: details.relPath, reason: "unchanged" });
+        continue;
+      }
+
+      // A full batch defers the other changed files to the next sync. They were still checked
+      // above, so the deletion pass below removes a file that is gone or no longer eligible and
+      // keeps one that is only deferred.
+      if (staged.length >= config.maxFilesPerSync) {
+        summary.skipped += 1;
+        summary.skippedFiles.push({ path: details.relPath, reason: "deferred" });
         continue;
       }
 

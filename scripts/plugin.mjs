@@ -14,7 +14,15 @@ import {
   HydraClient
 } from "./lib/hydra-client.mjs";
 import { redactSecrets, wasRedacted } from "./lib/sanitize.mjs";
-import { readState, withWorkspaceSyncLock, writeState } from "./lib/state.mjs";
+import {
+  addPendingSyncPaths,
+  LockBusyError,
+  readState,
+  selectSession,
+  takePendingSyncPaths,
+  withWorkspaceSyncLock,
+  writeState
+} from "./lib/state.mjs";
 import { extractPathsFromToolInput, syncWorkspace } from "./lib/workspace-sync.mjs";
 
 async function pathExists(filePath) {
@@ -418,24 +426,46 @@ async function handleSessionStart() {
   emitHookContext("SessionStart", additionalContext);
 }
 
-// Run one workspace sync while holding the workspace-sync lock, from the state the previous sync
-// recorded. Overlapping syncs (session start, file edits, a manual ingest) could otherwise upload
-// an older version of a file last, or delete chunks another sync just uploaded.
-async function syncWorkspaceLocked(runtime, options = {}) {
-  return withWorkspaceSyncLock(runtime.dataDir, async () => {
-    const state = await readState(runtime.dataDir);
-    const summary = await syncWorkspace({
-      client: runtime.client,
-      config: runtime.configResult.config,
-      projectRoot: runtime.configResult.projectRoot,
-      workspaceName: runtime.configResult.workspaceName,
-      state,
-      ...options
-    });
-    await writeState(runtime.dataDir, state, { removedFilePaths: removedPaths(summary) });
-    return summary;
+// One workspace sync from the state the previous sync recorded. Call it only while holding the
+// workspace-sync lock: overlapping syncs (session start, file edits, a manual ingest) could
+// otherwise upload an older version of a file last, or delete chunks another sync just uploaded.
+async function syncFromState(runtime, options = {}) {
+  const state = await readState(runtime.dataDir);
+  const summary = await syncWorkspace({
+    client: runtime.client,
+    config: runtime.configResult.config,
+    projectRoot: runtime.configResult.projectRoot,
+    workspaceName: runtime.configResult.workspaceName,
+    state,
+    ...options
   });
+  await writeState(runtime.dataDir, state, { removedFilePaths: removedPaths(summary) });
+  return summary;
 }
+
+// Sync the files edited while another sync held the lock. The lock holder does this before it
+// lets go, so an edit is never left out.
+async function syncPendingEdits(runtime, summary) {
+  for (;;) {
+    const paths = await takePendingSyncPaths(runtime.dataDir);
+    if (!paths.length) {
+      return summary;
+    }
+    const edits = await syncFromState(runtime, { candidatePaths: paths });
+    summary.errors.push(...edits.errors);
+  }
+}
+
+async function syncWorkspaceLocked(runtime, options = {}, lockOptions = {}) {
+  return withWorkspaceSyncLock(
+    runtime.dataDir,
+    async () => syncPendingEdits(runtime, await syncFromState(runtime, options)),
+    lockOptions
+  );
+}
+
+// A hook does not wait long behind another sync: the holder takes queued edits before it lets go.
+const HOOK_SYNC_WAIT_MS = 2000;
 
 async function handleSessionSyncHook() {
   const runtime = await getRuntime();
@@ -445,7 +475,12 @@ async function handleSessionSyncHook() {
     return;
   }
 
-  assertSyncComplete(await syncWorkspaceLocked(runtime));
+  try {
+    assertSyncComplete(await syncWorkspaceLocked(runtime, {}, { waitMs: HOOK_SYNC_WAIT_MS }));
+  } catch (error) {
+    // Another sync is running; the next session start syncs the workspace again.
+    if (!(error instanceof LockBusyError)) throw error;
+  }
 }
 
 async function handleUserPromptSubmit() {
@@ -474,7 +509,7 @@ async function handleUserPromptSubmit() {
   session.pendingPrompt = skipCapture ? "" : prompt;
   session.pendingPromptUpdatedAt = now;
   session.updatedAt = now;
-  state.lastSessionId = input.session_id || "unknown";
+  selectSession(state, input.session_id || "unknown");
   await writeState(dataDir, state);
 
   if (isSlashCommand) {
@@ -594,7 +629,7 @@ async function handleStop() {
   session.pendingPrompt = "";
   session.pendingPromptUpdatedAt = now;
   session.updatedAt = now;
-  state.lastSessionId = sessionId;
+  selectSession(state, sessionId);
 
   if (!userPrompt || !assistantText) {
     await writeState(dataDir, state);
@@ -671,7 +706,19 @@ async function handlePostToolUse() {
     return;
   }
 
-  assertSyncComplete(await syncWorkspaceLocked(runtime, { candidatePaths: paths }));
+  // Queue the edit first. If another sync holds the lock, it syncs the queued edit before it
+  // lets go; otherwise this hook syncs it.
+  await addPendingSyncPaths(runtime.dataDir, paths);
+  try {
+    const summary = await withWorkspaceSyncLock(
+      runtime.dataDir,
+      async () => syncPendingEdits(runtime, { errors: [] }),
+      { waitMs: HOOK_SYNC_WAIT_MS }
+    );
+    assertSyncComplete(summary);
+  } catch (error) {
+    if (!(error instanceof LockBusyError)) throw error;
+  }
 }
 
 function usage() {

@@ -314,19 +314,29 @@ test("a file record that a sync removed is not put back by an older reader", asy
   assert.equal(state.sessions.s.turns.length, 1);
 });
 
-test("the last writer that names a session sets lastSessionId", async () => {
-  const { readState, writeState } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/state.mjs")).href);
+test("the last hook that chooses a session sets lastSessionId, and a sync does not reset it", async () => {
+  const { readState, selectSession, writeState } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/state.mjs")).href);
   const dataDir = tempDir("last-session");
+  const lastSession = () => JSON.parse(fs.readFileSync(path.join(dataDir, "state.json"), "utf8")).lastSessionId;
   const seed = await readState(dataDir);
-  seed.lastSessionId = "A";
+  selectSession(seed, "A");
   await writeState(dataDir, seed);
+
   const stopA = await readState(dataDir);
   const stopB = await readState(dataDir);
-  stopB.lastSessionId = "B";
+  const sync = await readState(dataDir);
+  selectSession(stopB, "B");
   await writeState(dataDir, stopB);
-  stopA.lastSessionId = "A";
+  selectSession(stopA, "A"); // the same id it read, chosen again by a later stop
   await writeState(dataDir, stopA);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(dataDir, "state.json"), "utf8")).lastSessionId, "A");
+  assert.equal(lastSession(), "A");
+
+  const stopC = await readState(dataDir);
+  selectSession(stopC, "C");
+  await writeState(dataDir, stopC);
+  sync.files["/w/doc.md"] = { digest: "d", relPath: "doc.md" };
+  await writeState(dataDir, sync); // read when A was current; chose no session
+  assert.equal(lastSession(), "C");
 });
 
 test("an old lock that cannot be read is taken over", async () => {
@@ -371,17 +381,41 @@ test("workspace syncs in parallel processes run one at a time", async () => {
   }
 });
 
+test("an edit made while another sync holds the lock is queued, and the hook does not wait", async () => {
+  const { takePendingSyncPaths, withWorkspaceSyncLock } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/state.mjs")).href);
+  const dataDir = tempDir("queued-edit");
+  const workspace = tempDir("queued-edit-ws");
+  fs.writeFileSync(path.join(workspace, "notes.md"), "# Notes\n");
+  let hook;
+  await withWorkspaceSyncLock(dataDir, async () => {
+    hook = await runHook("post-tool-use", {
+      cwd: workspace,
+      env: {
+        HYDRADB_API_KEY: "test-key",
+        HYDRADB_DATABASE: "test-db",
+        HYDRADB_BASE_URL: `http://127.0.0.1:${await closedPort()}`,
+        CLAUDE_PLUGIN_DATA: dataDir
+      },
+      stdin: JSON.stringify({ tool_name: "Write", tool_input: { file_path: path.join(workspace, "notes.md") } })
+    });
+  });
+  assert.equal(hook.code, 0, hook.stderr);
+  assert.ok(hook.ms < 5000, `the hook waited ${hook.ms} ms`);
+  assert.deepEqual(await takePendingSyncPaths(dataDir), [path.join(workspace, "notes.md")]);
+  assert.deepEqual(await takePendingSyncPaths(dataDir), [], "taking the queue clears it");
+});
+
 // ---- secret redaction --------------------------------------------------------------------
 
 // Built at run time so the source holds no complete credential.
 const join = (...parts) => parts.join("");
 const SECRETS = {
-  "AWS secret key after a keyword": ["aws_secret_access_key = ", "wJalrXUtnrFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"],
+  "AWS secret key after a keyword": ["aws_secret_access_key = ", join("wJalrXUtnrFEMI/K7MDE", "NG/bPxRfiCYEXAMPLEKEY")],
   "AWS secret key after 'secret'": ["my AKIA key and secret ", join("Zq4vR8tY2uI6oP0aS3dF", "7gH1jK5lX9cV2bN6mQ8w")],
-  "slashed secret after 'secret'": ["secret ", "wJalrXUtnrFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"],
+  "slashed secret after 'secret'": ["secret ", join("wJalrXUtnrFEMI/K7MDE", "NG/bPxRfiCYEXAMPLEKEY")],
   "AWS secret key in .env": ["AWS_SECRET_ACCESS_KEY=", join("Lm3nB5vC7xZ9aS1dF3gH", "5jK7lQ9wE1rT3yU5iO7p")],
-  "database URL password": ["postgres://admin:", "hunter2pass", "@db.internal:5432/prod"],
-  "MySQL URL password in .env": ["DATABASE_URL=mysql://root:", "toor-Pa55", "@10.0.0.5/app"],
+  "database URL password": ["postgres://admin:", join("hunte", "r2pass"), "@db.internal:5432/prod"],
+  "MySQL URL password in .env": ["DATABASE_URL=mysql://root:", join("toor", "-Pa55"), "@10.0.0.5/app"],
   "Slack bot token": ["slack ", join("xoxb-", "2817364509123-2817364509456-", "Qw7Er9Ty2Ui4Op6As8Df0Gh")],
   "Slack user token": ["", join("xoxp-", "2817364509123-2817364509456-2817364509789-", "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6")],
   "Slack webhook": ["", join("https://hooks.slack.com/services/", "T0A1B2C3D/B4E5F6G7H/", "Zx9Yw8Vu7Ts6Rq5Po4Nm3Lk2")],
@@ -391,29 +425,38 @@ const SECRETS = {
   "Google API key": ["", join("AIza", "SyD-9tSrke72PouQMnMX-a7eZSW0jkFMBWY")],
   "OpenAI project key": ["", join("sk-proj-", "Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4zAb7cDe0fGh3iJk6lMn9oPq")],
   "npm token": ["", join("npm_", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8")],
-  "token in .env": ["MY_SERVICE_TOKEN=", "8f3b2c1d9e7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c"],
-  "password in JSON": ['{"db_password": "', "Corr3ct-Horse-Battery", '"}'],
-  "basic auth header": ["Authorization: Basic ", "YWRtaW46aHVudGVyMnBhc3N3b3Jk"],
+  "token in .env": ["MY_SERVICE_TOKEN=", join("8f3b2c1d9e7a6b5c4d3e", "2f1a0b9c8d7e6f5a4b3c")],
+  "password in JSON": ['{"db_password": "', join("Corr3ct-Ho", "rse-Battery"), '"}'],
+  "basic auth header": ["Authorization: Basic ", join("YWRtaW46aHVudG", "VyMnBhc3N3b3Jk")],
   "high-entropy value with no name": ["the value is ", join("Q2xhdWRlQ29kZQ", "x7Pz9Rk2Lm5Nv8Tb3Yw6")],
   // Already covered before; kept so a change does not lose them.
   "AWS access key": ["", join("AKIA", "IOSFODNN7EXAMPLE")],
   "GitHub classic token": ["", join("ghp_", "R7xK2mQ9vL4nT8wB3cF6hJ1pS5dG0aZ2yE4u")],
   "JWT bearer": ["Authorization: Bearer ", join("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.", "eyJzdWIiOiIxMjM0NTY3ODkwIn0.", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c")],
-  "private key": [join("-----BEGIN ", "RSA PRIVATE KEY-----\n"), "MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7MhgHcTz6sE2I2yPB", join("\n-----END ", "RSA PRIVATE KEY-----")],
-  "quoted passphrase with spaces": ['{"db_password": "', "correct horse battery staple", '"}'],
-  "quoted password with a comma": ['{"db_password":"', "horse,battery", '"}'],
-  "short Basic header": ["Authorization: Basic ", "dXNlcjpwYXNz"],
-  "lowercase basic header": ["authorization: basic ", "YWRtaW46aHVudGVyMnBhc3N3b3Jk"],
-  "URL password with no user name": ["redis://:", "hunter2pass", "@cache.internal:6379/0"],
+  "private key": [join("-----BEGIN ", "RSA PRIVATE KEY-----\n"), join("MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/", "ygWyF8PbnGy0AHB7MhgHcTz6sE2I2yPB"), join("\n-----END ", "RSA PRIVATE KEY-----")],
+  "quoted passphrase with spaces": ['{"db_password": "', join("correct horse ", "battery staple"), '"}'],
+  "quoted password with a comma": ['{"db_password":"', join("horse,", "battery"), '"}'],
+  "short Basic header": ["Authorization: Basic ", join("dXNlcj", "pwYXNz")],
+  "lowercase basic header": ["authorization: basic ", join("YWRtaW46aHVudG", "VyMnBhc3N3b3Jk")],
+  "URL password with no user name": ["redis://:", join("hunte", "r2pass"), "@cache.internal:6379/0"],
   "Stripe webhook secret": ["", join("whsec_", "0123456789abcdef0123456789abcdef")],
   "AWS-shaped key with no name": ["key ", join("Zq4vR8tY/I6oP0aS3dF7", "+H1jK5lX9cV2bN6mQ8wE")],
   "44-character Base64 key with a slash": ["value ", join("Q7vN2bR9tL4xK8mP3zH6", "/cD1fJ5sA0wE4uY9oV2gT8==")],
-  "lowercase password with underscores": ["db_password=", "correct_horse_battery_staple"],
-  "quoted lowercase password with underscores": ['db_password="', "summer_2026_winter", '"'],
-  "password that starts with env-": ["DB_PASSWORD=", "env-prod-hunter2"],
-  "JSON password on the next line": ['{"db_password":\n"', "hunter2pass", '"}'],
-  "code password on the next line": ["const password =\n  \"", "hunter2pass", '";'],
-  "YAML password on the next line": ["db:\n  password:\n    ", "hunter2pass-yaml", "\n  host: db"]
+  "lowercase password with underscores": ["db_password=", join("correct_horse_", "battery_staple")],
+  "quoted lowercase password with underscores": ['db_password="', join("summer_20", "26_winter"), '"'],
+  "password that starts with env-": ["DB_PASSWORD=", join("env-prod", "-hunter2")],
+  "JSON password on the next line": ['{"db_password":\n"', join("hunte", "r2pass"), '"}'],
+  "code password on the next line": ["const password =\n  \"", join("hunter", "2pass"), '";'],
+  "YAML password on the next line": ["db:\n  password:\n    ", join("hunter2p", "ass-yaml"), "\n  host: db"],
+  "short quoted password": ['db_password="', join("ro", "ot"), '"'],
+  "short single-quoted password": ["password = '", join("12", "345"), "'"],
+  "short bare password": ["password=", join("p4", "ss")],
+  "bare password with a comma": ["DB_PASSWORD=", join("hunter,", "2pass;x")],
+  "password that starts with config.": ["DB_PASSWORD=", join("config.", "hunter2")],
+  "40-character key with a short middle segment": ["value ", join("Q7vN2bR9tL4xK8mP3zH6", "/cD/fJ5sA0wE4uY9oV2g")],
+  "40-character key with word-like segments": ["value ", join("Ab7kLm9nQr2s/Tu4vWx6", "yZa8b/Cd0eFg1hIj3kMn")],
+  "key after a leading slash": ["value /", join("wJalrXUtnrFEMI/K7MDE", "NG/bPxRfiCYEXAMPLEKE")],
+  "password nested under a credentials key": ["credentials:\n  password: ", join("hunter", "2nested")]
 };
 
 test("redaction removes every common secret shape before text leaves the machine", async () => {
@@ -450,6 +493,12 @@ test("redaction keeps ordinary coding text", async () => {
     'const token = "if";',
     '"integrity": "sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg=="',
     "password:\n  DB_PASSWORD_FROM_VAULT",
+    "see packages/SDKv2/GraphQLClient/HTTPFactory/handlers and frontend/GraphQLv2/HTTPClientFactory",
+    "packages/CoreAPI/HTTPServer/ConfigV2 holds the server",
+    "password:\n  algorithm: bcrypt\n  rounds: 12",
+    "def connect(password: str, retries: int):",
+    "  token: true",
+    "const token = this.token;",
     "see src/platform/clients/GraphQLv2/HTTPClientFactory.ts",
     "download https://cdn.example.com/releases/v2.3.1/MyAppInstaller-Setup-2.3.1-x64-Release.exe"
   ];
@@ -553,6 +602,41 @@ test("a sync that reaches its file limit defers the other files and deletes none
   assert.equal(uploads, 1);
   assert.deepEqual(deleted, []);
   assert.equal(Object.keys(state.files).length, 3);
+});
+
+test("a full sync still removes a file that became ineligible after its batch was full", async () => {
+  const { syncWorkspace } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/workspace-sync.mjs")).href);
+  const project = tempDir("limit-ineligible");
+  fs.writeFileSync(path.join(project, "a.md"), "# a\n\nnew text\n");
+  fs.writeFileSync(path.join(project, "b.md"), "# b\n\nnew text\n");
+  fs.writeFileSync(path.join(project, "c.md"), "");
+  const state = {
+    files: Object.fromEntries(["a.md", "b.md", "c.md"].map((file) => [path.join(project, file), { digest: "old", relPath: file, target: "memory", chunkCount: 1 }])),
+    sessions: {},
+    lastSessionId: "",
+    lastRecall: null
+  };
+  const deleted = [];
+  await syncWorkspace({
+    client: {
+      tenantId: "db",
+      subTenantId: "",
+      addMemories: async (batch) => ({ acceptedIds: batch.map((item) => item.source_id), failedIds: [] }),
+      uploadKnowledge: async () => ({ acceptedIds: [], failedIds: [] }),
+      deleteKnowledge: async (ids) => (deleted.push(...ids), { deletedIds: ids, failedIds: [] }),
+      deleteMemories: async (ids) => (deleted.push(...ids), { deletedIds: ids, failedIds: [] })
+    },
+    config: {
+      includeGlobs: ["**/*.md"], excludeGlobs: [], maxFileSizeBytes: 1e6, maxFilesPerSync: 1, maxMemoryCharsPerChunk: 1e6,
+      maxMemoryChunksPerFile: 1, ingestionMode: "memory", writeTimeoutMs: 15000, userName: "", workspaceMemoryCustomInstructions: ""
+    },
+    projectRoot: project,
+    workspaceName: "limit-ineligible",
+    state
+  });
+  assert.equal(deleted.length, 1, `deleted: ${JSON.stringify(deleted)}`);
+  assert.ok(state.files[path.join(project, "b.md")], "the deferred file stays tracked");
+  assert.equal(state.files[path.join(project, "c.md")], undefined, "the emptied file is removed");
 });
 
 // ---- configuration from the environment only -----------------------------------------------
