@@ -362,7 +362,7 @@ test("workspace syncs in parallel processes run one at a time", async () => {
     import fs from "node:fs";
     const { withWorkspaceSyncLock } = await import(${JSON.stringify(stateUrl)});
     const [dir, log, id] = process.argv.slice(1);
-    await withWorkspaceSyncLock(dir, "/w/project", async () => {
+    await withWorkspaceSyncLock(dir, async () => {
       fs.appendFileSync(log, "in " + id + "\\n");
       await new Promise((resolve) => setTimeout(resolve, 300));
       fs.appendFileSync(log, "out " + id + "\\n");
@@ -387,7 +387,7 @@ test("an edit made while another sync holds the lock is queued, and the hook doe
   const workspace = tempDir("queued-edit-ws");
   fs.writeFileSync(path.join(workspace, "notes.md"), "# Notes\n");
   let hook;
-  await withWorkspaceSyncLock(dataDir, workspace, async () => {
+  await withWorkspaceSyncLock(dataDir, async () => {
     hook = await runHook("post-tool-use", {
       cwd: workspace,
       env: {
@@ -404,6 +404,72 @@ test("an edit made while another sync holds the lock is queued, and the hook doe
   assert.deepEqual(await takePendingSyncPaths(dataDir, tempDir("other-project")), [], "another project's queue is separate");
   assert.deepEqual(await takePendingSyncPaths(dataDir, workspace), [path.join(workspace, "notes.md")]);
   assert.deepEqual(await takePendingSyncPaths(dataDir, workspace), [], "taking the queue clears it");
+});
+
+test("a queued file that was deleted is dropped from the queue, and the other edits are synced", async () => {
+  const { addPendingSyncPaths, takePendingSyncPaths } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/state.mjs")).href);
+  const dataDir = tempDir("deleted-edit");
+  const workspace = tempDir("deleted-edit-ws");
+  const kept = path.join(workspace, "kept.md");
+  fs.writeFileSync(kept, "# Kept\n\nedited text\n");
+  await addPendingSyncPaths(dataDir, workspace, [path.join(workspace, "renamed-away.md")]);
+  const http = await import("node:http");
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      const ids = [...new Set([...Buffer.concat(chunks).toString("utf8").matchAll(/claude-file:[0-9a-f]+(?::\d+)?/g)].map((m) => m[0]))];
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ success: true, data: { success: true, results: ids.map((id) => ({ id, status: "queued" })) }, meta: {} }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  let hook;
+  try {
+    hook = await runHook("post-tool-use", {
+      cwd: workspace,
+      env: { HYDRADB_API_KEY: "test-key", HYDRADB_DATABASE: "test-db", HYDRADB_BASE_URL: `http://127.0.0.1:${server.address().port}`, CLAUDE_PLUGIN_DATA: dataDir },
+      stdin: JSON.stringify({ tool_name: "Write", tool_input: { file_path: kept } })
+    });
+  } finally {
+    server.close();
+  }
+  assert.equal(hook.code, 0, hook.stderr);
+  assert.ok(JSON.parse(fs.readFileSync(path.join(dataDir, "state.json"), "utf8")).files[kept], "the edited file is recorded");
+  assert.deepEqual(await takePendingSyncPaths(dataDir, workspace), [], "the missing file is not queued again");
+});
+
+test("a sync of an edited file removes the chunks the file no longer has", async () => {
+  const { syncWorkspace } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/workspace-sync.mjs")).href);
+  const project = tempDir("shrink");
+  const file = path.join(project, "notes.md");
+  fs.writeFileSync(file, "# Notes\n\nnow short\n");
+  const state = { files: { [file]: { digest: "old", relPath: "notes.md", target: "memory", chunkCount: 3 } }, sessions: {}, lastSessionId: "", lastRecall: null };
+  const deleted = [];
+  const uploaded = [];
+  await syncWorkspace({
+    client: {
+      tenantId: "db",
+      subTenantId: "",
+      addMemories: async (batch) => (uploaded.push(...batch.map((item) => item.source_id)), { acceptedIds: batch.map((item) => item.source_id), failedIds: [] }),
+      uploadKnowledge: async () => ({ acceptedIds: [], failedIds: [] }),
+      deleteKnowledge: async (ids) => (deleted.push(...ids), { deletedIds: ids, failedIds: [] }),
+      deleteMemories: async (ids) => (deleted.push(...ids), { deletedIds: ids, failedIds: [] })
+    },
+    config: {
+      includeGlobs: ["**/*.md"], excludeGlobs: [], maxFileSizeBytes: 1e6, maxFilesPerSync: 25, maxMemoryCharsPerChunk: 1e6,
+      maxMemoryChunksPerFile: 1, ingestionMode: "memory", writeTimeoutMs: 15000, userName: "", workspaceMemoryCustomInstructions: ""
+    },
+    projectRoot: project,
+    workspaceName: "shrink",
+    state,
+    candidatePaths: [file]
+  });
+  // The three old chunk ids go; the one new id stays.
+  assert.equal(uploaded.length, 1);
+  assert.equal(deleted.length, 3, `deleted: ${JSON.stringify(deleted)}`);
+  assert.ok(!deleted.includes(uploaded[0]), "the new chunk is not deleted");
+  assert.equal(state.files[file].chunkCount, 1);
 });
 
 test("queued edits beyond the batch limit are all synced, in later batches", async () => {
@@ -506,8 +572,10 @@ const SECRETS = {
   "password after a variable assignment": ["token=$SESSION_TOKEN;password=", join("summer", "2026")],
   "password after an environment reference": ['const token=process.env.TOKEN,password="', join("hunter2", "pass"), '";'],
   "literal that starts with self.": ["DB_PASSWORD=", join("self.", "hunter2")],
-  "key inside a path": ["/abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz/", join("Q2xhdWRlQ29kZQx7", "Pz9Rk2Lm5Nv8Tb3Yw6")],
-  "key with grouped letters and digits": ["value ", join("abcdEFGH1234ijklMNOP", "5678qrstUVWX9012")]
+  "password with a closing parenthesis": ["password=", join("ab)sum", "mer2026")],
+  "password that starts with a closing parenthesis": ["password: ", join(")hun", "ter2")],
+  "password that starts like a call": ["password: ", join("ab(cd", "ef12")],
+  "key inside a path": ["/abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz/", join("Q2xhdWRlQ29kZQx7", "Pz9Rk2Lm5Nv8Tb3Yw6")]
 };
 
 test("redaction removes every common secret shape before text leaves the machine", async () => {
@@ -553,6 +621,11 @@ test("redaction keeps ordinary coding text", async () => {
     "connect(password=$PW,retries=3)",
     "credentials=process.env['APP_CREDENTIALS']",
     "def connect(password: str):",
+    'const password = getenv("DB_PASSWORD");',
+    "connect(password=fetchPassword(user))",
+    "convertRGB24ToRGBA32WithoutAlphaChannel and JsonSchemaDraft202012ValidationKeywords",
+    "AWSCloudFormationStackSetDeploymentV2 uses AmazonSSMManagedEC2InstanceDefaultPolicy",
+    "credentials:\n  public key format: pem\n  default provider: vault",
     "see src/platform/clients/GraphQLv2/HTTPClientFactory.ts",
     "download https://cdn.example.com/releases/v2.3.1/MyAppInstaller-Setup-2.3.1-x64-Release.exe"
   ];

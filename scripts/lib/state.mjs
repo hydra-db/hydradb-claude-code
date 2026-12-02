@@ -183,25 +183,22 @@ const SYNC_LOCK = { staleMs: 30000, waitMs: 35000, what: "workspace sync" };
 export class LockBusyError extends Error {}
 
 /**
- * Run `work` while this process holds the workspace-sync lock of `projectRoot`. Two syncs of one
- * project that overlap (a session-start sync and a file-edit sync, or two edits of one file)
- * could otherwise upload an older version last, or delete chunks the other one just uploaded.
- * Projects that share a data folder each have their own lock. Callers read state.json inside
- * `work`, so they start from what the previous sync recorded.
+ * Run `work` while this process holds the workspace-sync lock of `dataDir`. Two syncs that
+ * overlap (a session-start sync and a file-edit sync, two edits of one file, or two projects
+ * that share the data folder and its state.json) could otherwise upload an older version last,
+ * delete chunks the other one just uploaded, or lose each other's rollback records. Callers read
+ * state.json inside `work`, so they start from what the previous sync recorded.
  * @param {{ waitMs?: number }} [options] how long to wait for another sync; throws LockBusyError after
  */
-export async function withWorkspaceSyncLock(dataDir, projectRoot, work, { waitMs = SYNC_LOCK.waitMs } = {}) {
+export async function withWorkspaceSyncLock(dataDir, work, { waitMs = SYNC_LOCK.waitMs } = {}) {
   await ensureDataDir(dataDir);
-  return withLock(path.join(dataDir, `workspace-sync-${projectKey(projectRoot)}.lock`), { ...SYNC_LOCK, waitMs }, work);
+  return withLock(path.join(dataDir, "workspace-sync.lock"), { ...SYNC_LOCK, waitMs }, work);
 }
 
-function projectKey(projectRoot) {
-  return crypto.createHash("sha256").update(path.resolve(projectRoot)).digest("hex").slice(0, 16);
-}
-
-// Files edited while a sync of their project runs wait here, per project, and the sync that holds
-// that project's lock takes them before it lets go of it. An edit hook so never waits behind a
-// long sync, and its file is not dropped.
+// Files edited while a sync runs wait here, per project. The sync that holds the lock takes its
+// own project's edits before it lets go of it; another project's edits stay queued for that
+// project's next hook or session start. An edit hook so never waits behind a long sync, and its
+// file is not dropped.
 const PENDING_SYNC = "pending-sync.json";
 
 /** Queue `paths` of `projectRoot` for its next workspace sync. */

@@ -550,13 +550,19 @@ export async function syncWorkspace({
     }
   }
 
-  if (candidatePaths == null) {
+  // A full sync reconciles every tracked file. A sync of given paths (a file edit) reconciles only
+  // those, so a file that shrank loses its extra chunks and a file that is no longer eligible is
+  // removed; it never takes an unscanned file for a deleted one.
+  {
     const memoryIdsToDelete = new Set();
     const knowledgeIdsToDelete = [];
     const deletedMemoryPaths = [];
     const deletedKnowledgePaths = [];
 
     for (const [filePath, previous] of Object.entries(state.files || {})) {
+      if (candidatePaths != null && !scannedPaths.has(filePath)) {
+        continue;
+      }
       const wasDeleted = !scannedPaths.has(filePath);
       const ineligible = ineligibleByPath.get(filePath);
       const stagedEntry = stagedByPath.get(filePath);

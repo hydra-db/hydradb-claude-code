@@ -449,9 +449,15 @@ async function syncFromState(runtime, options = {}) {
 async function syncPendingEdits(runtime, summary) {
   const { dataDir, configResult } = runtime;
   for (;;) {
-    const paths = await takePendingSyncPaths(dataDir, configResult.projectRoot);
-    if (!paths.length) {
+    const queued = await takePendingSyncPaths(dataDir, configResult.projectRoot);
+    if (!queued.length) {
       return summary;
+    }
+    // A file deleted or renamed since it was queued has nothing to upload; the next full sync
+    // reconciles it. Keeping it would fail every later drain.
+    const paths = (await Promise.all(queued.map(async (file) => ((await pathExists(file)) ? file : null)))).filter(Boolean);
+    if (!paths.length) {
+      continue;
     }
     let edits;
     try {
@@ -478,7 +484,6 @@ async function syncPendingEdits(runtime, summary) {
 async function syncWorkspaceLocked(runtime, options = {}, lockOptions = {}) {
   return withWorkspaceSyncLock(
     runtime.dataDir,
-    runtime.configResult.projectRoot,
     async () => syncPendingEdits(runtime, await syncFromState(runtime, options)),
     lockOptions
   );
@@ -732,7 +737,6 @@ async function handlePostToolUse() {
   try {
     const summary = await withWorkspaceSyncLock(
       runtime.dataDir,
-      configResult.projectRoot,
       async () => syncPendingEdits(runtime, { errors: [] }),
       { waitMs: HOOK_SYNC_WAIT_MS }
     );
