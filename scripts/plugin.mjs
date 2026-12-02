@@ -443,22 +443,42 @@ async function syncFromState(runtime, options = {}) {
   return summary;
 }
 
-// Sync the files edited while another sync held the lock. The lock holder does this before it
-// lets go, so an edit is never left out.
+// Sync the files of this project edited while another sync held its lock. The lock holder does
+// this before it lets go, so an edit is never left out. Paths go back on the queue when their
+// sync fails, or when the batch limit defers them; deferred paths are synced in the next batch.
 async function syncPendingEdits(runtime, summary) {
+  const { dataDir, configResult } = runtime;
   for (;;) {
-    const paths = await takePendingSyncPaths(runtime.dataDir);
+    const paths = await takePendingSyncPaths(dataDir, configResult.projectRoot);
     if (!paths.length) {
       return summary;
     }
-    const edits = await syncFromState(runtime, { candidatePaths: paths });
+    let edits;
+    try {
+      edits = await syncFromState(runtime, { candidatePaths: paths });
+    } catch (error) {
+      await addPendingSyncPaths(dataDir, configResult.projectRoot, paths);
+      throw error;
+    }
     summary.errors.push(...edits.errors);
+    if (edits.errors.length) {
+      // Keep them for the next sync rather than retrying in a loop against a failing API.
+      await addPendingSyncPaths(dataDir, configResult.projectRoot, paths);
+      return summary;
+    }
+    const deferred = edits.skippedFiles
+      .filter((entry) => entry.reason === "deferred")
+      .map((entry) => path.join(configResult.projectRoot, entry.path));
+    if (deferred.length) {
+      await addPendingSyncPaths(dataDir, configResult.projectRoot, deferred);
+    }
   }
 }
 
 async function syncWorkspaceLocked(runtime, options = {}, lockOptions = {}) {
   return withWorkspaceSyncLock(
     runtime.dataDir,
+    runtime.configResult.projectRoot,
     async () => syncPendingEdits(runtime, await syncFromState(runtime, options)),
     lockOptions
   );
@@ -708,10 +728,11 @@ async function handlePostToolUse() {
 
   // Queue the edit first. If another sync holds the lock, it syncs the queued edit before it
   // lets go; otherwise this hook syncs it.
-  await addPendingSyncPaths(runtime.dataDir, paths);
+  await addPendingSyncPaths(runtime.dataDir, configResult.projectRoot, paths);
   try {
     const summary = await withWorkspaceSyncLock(
       runtime.dataDir,
+      configResult.projectRoot,
       async () => syncPendingEdits(runtime, { errors: [] }),
       { waitMs: HOOK_SYNC_WAIT_MS }
     );

@@ -183,50 +183,70 @@ const SYNC_LOCK = { staleMs: 30000, waitMs: 35000, what: "workspace sync" };
 export class LockBusyError extends Error {}
 
 /**
- * Run `work` while this process holds the workspace-sync lock of `dataDir`. Two syncs that
- * overlap (a session-start sync and a file-edit sync, or two edits of one file) could otherwise
- * upload an older version last, or delete chunks the other one just uploaded. Callers read
- * state.json inside `work`, so they start from what the previous sync recorded.
+ * Run `work` while this process holds the workspace-sync lock of `projectRoot`. Two syncs of one
+ * project that overlap (a session-start sync and a file-edit sync, or two edits of one file)
+ * could otherwise upload an older version last, or delete chunks the other one just uploaded.
+ * Projects that share a data folder each have their own lock. Callers read state.json inside
+ * `work`, so they start from what the previous sync recorded.
  * @param {{ waitMs?: number }} [options] how long to wait for another sync; throws LockBusyError after
  */
-export async function withWorkspaceSyncLock(dataDir, work, { waitMs = SYNC_LOCK.waitMs } = {}) {
+export async function withWorkspaceSyncLock(dataDir, projectRoot, work, { waitMs = SYNC_LOCK.waitMs } = {}) {
   await ensureDataDir(dataDir);
-  return withLock(path.join(dataDir, "workspace-sync.lock"), { ...SYNC_LOCK, waitMs }, work);
+  return withLock(path.join(dataDir, `workspace-sync-${projectKey(projectRoot)}.lock`), { ...SYNC_LOCK, waitMs }, work);
 }
 
-// Files edited while a sync runs wait here, and the sync that holds the lock takes them before it
-// lets go of it. An edit hook so never waits behind a long sync, and its file is not dropped.
+function projectKey(projectRoot) {
+  return crypto.createHash("sha256").update(path.resolve(projectRoot)).digest("hex").slice(0, 16);
+}
+
+// Files edited while a sync of their project runs wait here, per project, and the sync that holds
+// that project's lock takes them before it lets go of it. An edit hook so never waits behind a
+// long sync, and its file is not dropped.
 const PENDING_SYNC = "pending-sync.json";
 
-/** Queue `paths` for the next workspace sync. */
-export async function addPendingSyncPaths(dataDir, paths) {
-  await ensureDataDir(dataDir);
-  const file = path.join(dataDir, PENDING_SYNC);
-  await withLock(`${file}.lock`, { ...STATE_LOCK, what: PENDING_SYNC }, async () => {
-    const queued = await readPending(file);
-    await writeAtomically(file, JSON.stringify({ paths: [...new Set([...queued, ...paths])] }));
+/** Queue `paths` of `projectRoot` for its next workspace sync. */
+export async function addPendingSyncPaths(dataDir, projectRoot, paths) {
+  await updatePending(dataDir, (queues) => {
+    const key = path.resolve(projectRoot);
+    queues[key] = [...new Set([...(queues[key] || []), ...paths])];
   });
 }
 
-/** Take (and clear) the queued paths. */
-export async function takePendingSyncPaths(dataDir) {
+/** Take (and clear) the queued paths of `projectRoot`; other projects' paths stay queued. */
+export async function takePendingSyncPaths(dataDir, projectRoot) {
+  let taken = [];
+  await updatePending(dataDir, (queues) => {
+    const key = path.resolve(projectRoot);
+    taken = queues[key] || [];
+    delete queues[key];
+  });
+  return taken;
+}
+
+async function updatePending(dataDir, change) {
   await ensureDataDir(dataDir);
   const file = path.join(dataDir, PENDING_SYNC);
-  return withLock(`${file}.lock`, { ...STATE_LOCK, what: PENDING_SYNC }, async () => {
-    const queued = await readPending(file);
-    if (queued.length) {
+  await withLock(`${file}.lock`, { ...STATE_LOCK, what: PENDING_SYNC }, async () => {
+    const queues = await readPending(file);
+    change(queues);
+    if (Object.keys(queues).length) {
+      await writeAtomically(file, JSON.stringify(queues));
+    } else {
       await fs.rm(file, { force: true });
     }
-    return queued;
   });
 }
 
 async function readPending(file) {
   try {
     const parsed = JSON.parse(await fs.readFile(file, "utf8"));
-    return Array.isArray(parsed?.paths) ? parsed.paths.filter((entry) => typeof entry === "string") : [];
+    const queues = {};
+    for (const [root, paths] of Object.entries(parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {})) {
+      if (Array.isArray(paths)) queues[root] = paths.filter((entry) => typeof entry === "string");
+    }
+    return queues;
   } catch {
-    return [];
+    return {};
   }
 }
 

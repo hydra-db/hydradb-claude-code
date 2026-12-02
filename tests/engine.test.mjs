@@ -362,7 +362,7 @@ test("workspace syncs in parallel processes run one at a time", async () => {
     import fs from "node:fs";
     const { withWorkspaceSyncLock } = await import(${JSON.stringify(stateUrl)});
     const [dir, log, id] = process.argv.slice(1);
-    await withWorkspaceSyncLock(dir, async () => {
+    await withWorkspaceSyncLock(dir, "/w/project", async () => {
       fs.appendFileSync(log, "in " + id + "\\n");
       await new Promise((resolve) => setTimeout(resolve, 300));
       fs.appendFileSync(log, "out " + id + "\\n");
@@ -387,7 +387,7 @@ test("an edit made while another sync holds the lock is queued, and the hook doe
   const workspace = tempDir("queued-edit-ws");
   fs.writeFileSync(path.join(workspace, "notes.md"), "# Notes\n");
   let hook;
-  await withWorkspaceSyncLock(dataDir, async () => {
+  await withWorkspaceSyncLock(dataDir, workspace, async () => {
     hook = await runHook("post-tool-use", {
       cwd: workspace,
       env: {
@@ -401,8 +401,52 @@ test("an edit made while another sync holds the lock is queued, and the hook doe
   });
   assert.equal(hook.code, 0, hook.stderr);
   assert.ok(hook.ms < 5000, `the hook waited ${hook.ms} ms`);
-  assert.deepEqual(await takePendingSyncPaths(dataDir), [path.join(workspace, "notes.md")]);
-  assert.deepEqual(await takePendingSyncPaths(dataDir), [], "taking the queue clears it");
+  assert.deepEqual(await takePendingSyncPaths(dataDir, tempDir("other-project")), [], "another project's queue is separate");
+  assert.deepEqual(await takePendingSyncPaths(dataDir, workspace), [path.join(workspace, "notes.md")]);
+  assert.deepEqual(await takePendingSyncPaths(dataDir, workspace), [], "taking the queue clears it");
+});
+
+test("queued edits beyond the batch limit are all synced, in later batches", async () => {
+  const { addPendingSyncPaths, takePendingSyncPaths } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/state.mjs")).href);
+  const dataDir = tempDir("batched-edits");
+  const workspace = tempDir("batched-edits-ws");
+  const files = ["a.md", "b.md", "c.md"].map((file) => path.join(workspace, file));
+  for (const file of files) fs.writeFileSync(file, `# ${path.basename(file)}\n\nedited text\n`);
+  fs.writeFileSync(path.join(workspace, ".hydradb-plugin.json"), JSON.stringify({ maxFilesPerSync: 1 }));
+  await addPendingSyncPaths(dataDir, workspace, files.slice(1));
+  // A capture API: accepts every memory and records its source id.
+  const uploaded = [];
+  const http = await import("node:http");
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks).toString("utf8");
+      const ids = [...body.matchAll(/claude-file:[0-9a-f]+(?::\d+)?/g)].map((match) => match[0]);
+      uploaded.push(...ids);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ success: true, data: { success: true, results: [...new Set(ids)].map((id) => ({ id, status: "queued" })) }, meta: {} }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const hook = await runHook("post-tool-use", {
+      cwd: workspace,
+      env: {
+        HYDRADB_API_KEY: "test-key",
+        HYDRADB_DATABASE: "test-db",
+        HYDRADB_BASE_URL: `http://127.0.0.1:${server.address().port}`,
+        CLAUDE_PLUGIN_DATA: dataDir
+      },
+      stdin: JSON.stringify({ tool_name: "Write", tool_input: { file_path: files[0] } })
+    });
+    assert.equal(hook.code, 0, hook.stderr);
+  } finally {
+    server.close();
+  }
+  const state = JSON.parse(fs.readFileSync(path.join(dataDir, "state.json"), "utf8"));
+  assert.deepEqual(Object.keys(state.files).sort(), [...files].sort(), "every queued file was synced and recorded");
+  assert.deepEqual(await takePendingSyncPaths(dataDir, workspace), []);
 });
 
 // ---- secret redaction --------------------------------------------------------------------
@@ -456,7 +500,14 @@ const SECRETS = {
   "40-character key with a short middle segment": ["value ", join("Q7vN2bR9tL4xK8mP3zH6", "/cD/fJ5sA0wE4uY9oV2g")],
   "40-character key with word-like segments": ["value ", join("Ab7kLm9nQr2s/Tu4vWx6", "yZa8b/Cd0eFg1hIj3kMn")],
   "key after a leading slash": ["value /", join("wJalrXUtnrFEMI/K7MDE", "NG/bPxRfiCYEXAMPLEKE")],
-  "password nested under a credentials key": ["credentials:\n  password: ", join("hunter", "2nested")]
+  "password nested under a credentials key": ["credentials:\n  password: ", join("hunter", "2nested")],
+  "YAML password with a comment that has a colon": ["password:\n  ", join("hunter2", "pass"), " # TODO: rotate"],
+  "token under a quoted YAML key": ['credentials:\n  "token": ', join("abc123", "secretvalue")],
+  "password after a variable assignment": ["token=$SESSION_TOKEN;password=", join("summer", "2026")],
+  "password after an environment reference": ['const token=process.env.TOKEN,password="', join("hunter2", "pass"), '";'],
+  "literal that starts with self.": ["DB_PASSWORD=", join("self.", "hunter2")],
+  "key inside a path": ["/abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz/", join("Q2xhdWRlQ29kZQx7", "Pz9Rk2Lm5Nv8Tb3Yw6")],
+  "key with grouped letters and digits": ["value ", join("abcdEFGH1234ijklMNOP", "5678qrstUVWX9012")]
 };
 
 test("redaction removes every common secret shape before text leaves the machine", async () => {
@@ -498,7 +549,10 @@ test("redaction keeps ordinary coding text", async () => {
     "password:\n  algorithm: bcrypt\n  rounds: 12",
     "def connect(password: str, retries: int):",
     "  token: true",
-    "const token = this.token;",
+    "PASSWORD=$DB_PASSWORD;export FOO=bar",
+    "connect(password=$PW,retries=3)",
+    "credentials=process.env['APP_CREDENTIALS']",
+    "def connect(password: str):",
     "see src/platform/clients/GraphQLv2/HTTPClientFactory.ts",
     "download https://cdn.example.com/releases/v2.3.1/MyAppInstaller-Setup-2.3.1-x64-Release.exe"
   ];

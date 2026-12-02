@@ -6,23 +6,30 @@ const CREDENTIAL_NAME =
   "[A-Za-z0-9_.-]{0,64}(?:secret|token|passw(?:or)?d|pwd|api[_-]?key|access[_-]?key|private[_-]?key|credentials?)";
 
 // An assigned value: a whole quoted string of any length (spaces and punctuation included), or a
-// bare word of 4 or more characters up to the next space (commas and semicolons included).
+// bare word of 4 or more characters up to the next space. A bare word keeps its commas and
+// semicolons, except one that starts the next assignment or shell command
+// (`token=$X;password=...`, `f(password=x,retries=3)`, `...;export FOO=1`); it never takes a `)`.
 const QUOTED_VALUE = String.raw`"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'`;
-const BARE_VALUE = String.raw`[^\s"']{4,}`;
+const NEXT_STATEMENT = String.raw`[ \t]*(?:[A-Za-z_][\w.-]{0,64}[ \t]*[:=]|(?:export|unset|set|then|fi|do|done|echo|cd)\b)`;
+const BARE_VALUE = String.raw`(?:[^\s"'),;]|[,;](?!${NEXT_STATEMENT})){4,}`;
+// A line that starts with a (quoted or bare) YAML key: `algorithm: bcrypt`, `"token": ...`.
+const YAML_KEY_LINE = String.raw`["']?[^\s:#"']+["']?:(?:[ \t]|$)`;
 // What follows `name =` or `name:`: the value on the same line, a quoted value on the next line
 // (JSON, code), or an indented bare value on the next line (YAML). A bare value on the next,
 // unindented line belongs to another setting (`DB_PASSWORD=` then `DB_HOST=...`), and an indented
-// line that is itself a YAML key (`password:` then `  algorithm: bcrypt`) is a nested setting.
-const ASSIGNED_VALUE = String.raw`(?:[ \t]*(${QUOTED_VALUE}|${BARE_VALUE})|[ \t]*\r?\n[ \t]*(${QUOTED_VALUE})|[ \t]*\r?\n[ \t]+(?![^\n]*:(?:[ \t]|$))(${BARE_VALUE}))`;
+// line that starts with a YAML key (`password:` then `  algorithm: bcrypt`) is a nested setting.
+// A comment after a value (`hunter2 # note: rotate`) does not make the line a key.
+const ASSIGNED_VALUE = String.raw`(?:[ \t]*(${QUOTED_VALUE}|${BARE_VALUE})|[ \t]*\r?\n[ \t]*(?!${YAML_KEY_LINE})(${QUOTED_VALUE})|[ \t]*\r?\n[ \t]+(?!${YAML_KEY_LINE})(${BARE_VALUE}))`;
 
 // Values that only show where a secret is or what it looks like stay readable, quoted or not:
 // ${VAR}, $(cmd), <key>, {{ secret }}, %VAR%, your-api-key, xxxx, ***, ...
 const PLACEHOLDER_VALUE = /^(?:$|\[REDACTED|\$\{|\$\(|<|\{\{|%[A-Za-z_]|your[-_ ]|x{4}|\*{3}|\.{3})/i;
 // Unquoted code that reads a secret from somewhere else stays too: $VAR, process.env.X,
-// os.environ[...], getenv(...), this.x, a function call, `await` / `new` before one, a type
-// (`accessToken: string`, `password: str`), or a boolean. A quoted value is a literal, so these never apply to it.
+// process.env['X'], os.environ[...], getenv(...), a function call, `await` / `new` before one,
+// a type (`accessToken: string`, `password: str`), or a boolean. A quoted value is a literal, so
+// these never apply to it.
 const CODE_REFERENCE =
-  /^(?:\$[A-Za-z_]|(?:process\.env|import\.meta\.env)\.[A-Za-z_]|os\.environ(?:\[|\.get\()|(?:os\.getenv|getenv|System\.getenv)\(|(?:this|self)\.[A-Za-z_]|[A-Za-z_$][\w$.]{2,}\(|(?:await|new|yield|typeof)$|(?:string|number|boolean|any|unknown|undefined|null|never|str|int|float|bool|bytes|None|Optional\[\w+\]|true|false|yes|no|on|off|nil)$)/;
+  /^(?:\$[A-Za-z_]|(?:process\.env|import\.meta\.env)(?:\.[A-Za-z_]|\[)|os\.environ(?:\[|\.get\()|(?:os\.getenv|getenv|System\.getenv)\(|[A-Za-z_$][\w$.]*\(|(?:await|new|yield|typeof)$|(?:string|number|boolean|any|unknown|undefined|null|never|str|int|float|bool|bytes|None|Optional\[\w+\]|true|false|yes|no|on|off|nil)$)/;
 // An unquoted UPPER_CASE name with an underscore (`password: DB_PASSWORD`) is a variable. The
 // check is case-sensitive: `correct_horse_battery_staple` is a password.
 const UPPER_CASE_NAME = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/;
@@ -111,12 +118,13 @@ const SECRET_PATTERNS = [
   }
 ];
 
-// A run of 32 or more key characters that mixes upper case, lower case and digits and looks
-// random is treated as a credential even with no name next to it. Integrity digests (sha512-...)
-// are skipped whole. A run with `/` (Base64) is judged whole. "Looks random" needs high entropy
-// and frequent switches between upper case, lower case and digits: random keys switch at about
-// every other character, while paths and identifiers (GraphQLv2/HTTPClientFactory) switch only
-// at word boundaries. Git hashes and UUIDs (no upper case) stay.
+// A run of 32 or more key characters that mixes upper case, lower case and digits and has high
+// entropy is treated as a credential even with no name next to it. Git hashes and UUIDs (no upper
+// case) stay, and integrity digests (sha512-...) are skipped whole. A run with `/` (Base64 or a
+// path) is judged whole first, where "random" also needs frequent switches between upper case,
+// lower case and digits: random keys switch at about every other character, paths only at word
+// boundaries (GraphQLv2/HTTPClientFactory). Its segments of 32 or more characters are then judged
+// on their own, so a key inside a path is still found.
 const ENTROPY_SCAN = new RegExp(
   [
     String.raw`(\bsha(?:1|256|384|512)-[A-Za-z0-9+/]+={0,2})`,
@@ -149,11 +157,12 @@ function shannonEntropy(text) {
   return bits;
 }
 
-function looksRandom(token) {
+function looksRandom(token, { switches = false } = {}) {
   // Subresource-integrity and similar digests ("sha256-...") are not credentials.
   if (/^sha(?:1|256|384|512)-/i.test(token)) return false;
   if (!/[A-Z]/.test(token) || !/[a-z]/.test(token) || !/[0-9]/.test(token)) return false;
-  return shannonEntropy(token) >= MIN_TOKEN_ENTROPY && classSwitchRate(token) >= MIN_CLASS_SWITCH_RATE;
+  if (shannonEntropy(token) < MIN_TOKEN_ENTROPY) return false;
+  return !switches || classSwitchRate(token) >= MIN_CLASS_SWITCH_RATE;
 }
 
 // Literal credentials registered at construction and stripped by exact match,
@@ -222,7 +231,9 @@ export function redactSecrets(text) {
 
   return redacted.replace(ENTROPY_SCAN, (match, digest, slashed, plain) => {
     if (digest) return match;
-    return looksRandom(slashed ?? plain) ? "[REDACTED:high-entropy]" : match;
+    if (plain) return looksRandom(plain) ? "[REDACTED:high-entropy]" : match;
+    if (looksRandom(slashed, { switches: true })) return "[REDACTED:high-entropy]";
+    return match.replace(/[^/]{32,}/g, (segment) => (looksRandom(segment) ? "[REDACTED:high-entropy]" : segment));
   });
 }
 
