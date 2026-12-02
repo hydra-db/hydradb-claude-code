@@ -7,12 +7,14 @@ const CREDENTIAL_NAME =
 
 // An assigned value: a whole quoted string of any length (spaces and punctuation included), or a
 // bare word of 4 or more characters up to the next space or quote. A bare word keeps all its
-// punctuation, but it ends where the next assignment (`name=`, `name:`) or shell command
-// (`;export ...`) starts after a punctuation mark, so `token=$X;password=...` and
-// `{token:process.env.T});f({password:"..."})` leave the next credential to its own match.
+// punctuation. After its first 4 characters it ends only where the next assignment (`name=`,
+// `name:`) or shell command starts right after a statement separator (`;`, `,`, `{`, `(`), or at
+// an earlier redaction marker, so `token=$X;password=...` and `{token:process.env.T});
+// f({password:"..."})` leave the next credential to its own match, while `ab!cd=efgh` and
+// `abcd/efgh=` stay one value.
 const QUOTED_VALUE = String.raw`"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'`;
-const NEXT_STATEMENT = String.raw`\[REDACTED:|(?<=[^\w\s.$-])(?:[A-Za-z_][\w.-]{0,64}[ \t]*[:=]|(?:export|unset|set|then|fi|do|done|echo|cd)\b)`;
-const BARE_VALUE = String.raw`[^\s"'](?:(?!${NEXT_STATEMENT})[^\s"']){3,}`;
+const NEXT_STATEMENT = String.raw`\[REDACTED:|(?<=[;,{(])(?:[A-Za-z_][\w.-]{0,64}[ \t]*[:=]|(?:export|unset|set|then|fi|do|done|echo|cd)\b)`;
+const BARE_VALUE = String.raw`[^\s"']{4}(?:(?!${NEXT_STATEMENT})[^\s"'])*`;
 // A line that starts with a YAML key: a quoted key (`"token": ...`) or a bare one- or multi-word
 // key (`algorithm: bcrypt`, `public key format: pem`). A quoted value with `: ` inside is not a
 // key (`"correct horse: battery"`), and a `#` starts a comment (`hunter2 # note: rotate`).
@@ -83,16 +85,33 @@ function codeTail(value) {
   return /[^,;][,;]$/.test(value) ? value.slice(-1) : "";
 }
 
+// A lookup that can start a value followed by more code: $VAR, process.env.X, os.environ[...],
+// getenv(...), one closed call. Words that are only references on their own (true, str, an
+// UPPER_CASE name) never start a split, so `true;hunter2pass` stays one literal.
+const LEADING_LOOKUP = new RegExp(
+  "^(?:" +
+    [
+      String.raw`\$[A-Za-z_]\w*`,
+      String.raw`(?:process\.env|import\.meta\.env)(?:\.[A-Za-z_]\w*|\[[^\]]+\])`,
+      String.raw`os\.environ(?:\[[^\]]+\]|\.get\([^()]*\))`,
+      String.raw`(?:os\.getenv|getenv|System\.getenv)\([^()]*\)`,
+      String.raw`[A-Za-z_$][\w$.]*\([^()]*\)`
+    ].join("|") +
+    ")$"
+);
+// What may follow such a lookup: closing brackets and separators, then nothing or the start of
+// more code (a call, a member, an opening bracket), as in `process.env.T});connect({`.
+const CODE_AFTER_LOOKUP = /^[)}\];,]+(?:$|[A-Za-z_$][\w$.]*[({.[]|[({[])/;
+
 /**
- * The longest start of `value` that is a reference followed by code (`)`, `}`, `]`, `;`, `,`),
- * or null. `process.env.T});f({` starts with the reference `process.env.T`; the rest is code.
- * Only the first 200 characters are tried, since a reference is short.
+ * The longest start of `value` that is a lookup followed by code, or null. Only the first 200
+ * characters are tried, since a lookup is short.
  */
 function referencePrefix(value) {
   for (let end = Math.min(value.length - 1, 200); end > 0; end--) {
     if (!")}];,".includes(value[end])) continue;
     const head = value.slice(0, end);
-    if (isReference(head)) return head;
+    if (LEADING_LOOKUP.test(head) && CODE_AFTER_LOOKUP.test(value.slice(end))) return head;
   }
   return null;
 }

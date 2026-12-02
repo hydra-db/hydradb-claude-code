@@ -548,6 +548,12 @@ const SECRETS = {
   "password that ends with a colon": ["DB_PASSWORD=", join("tr", "ue:")],
   "UPPER_CASE password that ends with a colon": ["DB_PASSWORD=", join("MY_DB_", "PASS:")],
   "password after a reference in compact code": ['connect({token:process.env.TOKEN});connect({password:"', join("hunter2", "pass"), '"})'],
+  "password that starts with a boolean and a separator": ["DB_PASSWORD=", join("true;hun", "ter2pass")],
+  "password that starts with a boolean and a comma": ["password: ", join("true,hun", "ter2pass")],
+  "password with assignment-like text after punctuation": ["DB_PASSWORD=", join("ab!cd=", "efgh5678")],
+  "password with a slash and an equals sign": ["DB_PASSWORD=", join("abcd/efgh", "ijkl=")],
+  "password with a colon and an equals sign": ["DB_PASSWORD=", join("ab:cd=", "efgh5678")],
+  "password with command-like text": ["DB_PASSWORD=", join("!echo-", "2026")],
   "key inside a path": ["/abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz/", join("Q2xhdWRlQ29kZQx7", "Pz9Rk2Lm5Nv8Tb3Yw6")]
 };
 
