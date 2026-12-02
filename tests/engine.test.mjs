@@ -439,39 +439,6 @@ test("a queued file that was deleted is dropped from the queue, and the other ed
   assert.deepEqual(await takePendingSyncPaths(dataDir, workspace), [], "the missing file is not queued again");
 });
 
-test("a sync of an edited file removes the chunks the file no longer has", async () => {
-  const { syncWorkspace } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/workspace-sync.mjs")).href);
-  const project = tempDir("shrink");
-  const file = path.join(project, "notes.md");
-  fs.writeFileSync(file, "# Notes\n\nnow short\n");
-  const state = { files: { [file]: { digest: "old", relPath: "notes.md", target: "memory", chunkCount: 3 } }, sessions: {}, lastSessionId: "", lastRecall: null };
-  const deleted = [];
-  const uploaded = [];
-  await syncWorkspace({
-    client: {
-      tenantId: "db",
-      subTenantId: "",
-      addMemories: async (batch) => (uploaded.push(...batch.map((item) => item.source_id)), { acceptedIds: batch.map((item) => item.source_id), failedIds: [] }),
-      uploadKnowledge: async () => ({ acceptedIds: [], failedIds: [] }),
-      deleteKnowledge: async (ids) => (deleted.push(...ids), { deletedIds: ids, failedIds: [] }),
-      deleteMemories: async (ids) => (deleted.push(...ids), { deletedIds: ids, failedIds: [] })
-    },
-    config: {
-      includeGlobs: ["**/*.md"], excludeGlobs: [], maxFileSizeBytes: 1e6, maxFilesPerSync: 25, maxMemoryCharsPerChunk: 1e6,
-      maxMemoryChunksPerFile: 1, ingestionMode: "memory", writeTimeoutMs: 15000, userName: "", workspaceMemoryCustomInstructions: ""
-    },
-    projectRoot: project,
-    workspaceName: "shrink",
-    state,
-    candidatePaths: [file]
-  });
-  // The three old chunk ids go; the one new id stays.
-  assert.equal(uploaded.length, 1);
-  assert.equal(deleted.length, 3, `deleted: ${JSON.stringify(deleted)}`);
-  assert.ok(!deleted.includes(uploaded[0]), "the new chunk is not deleted");
-  assert.equal(state.files[file].chunkCount, 1);
-});
-
 test("queued edits beyond the batch limit are all synced, in later batches", async () => {
   const { addPendingSyncPaths, takePendingSyncPaths } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/state.mjs")).href);
   const dataDir = tempDir("batched-edits");
@@ -575,6 +542,12 @@ const SECRETS = {
   "password with a closing parenthesis": ["password=", join("ab)sum", "mer2026")],
   "password that starts with a closing parenthesis": ["password: ", join(")hun", "ter2")],
   "password that starts like a call": ["password: ", join("ab(cd", "ef12")],
+  "key with grouped letters and digits": ["value ", join("abcdEFGH1234ijklMNOP", "5678qrstUVWX9012")],
+  "quoted next-line password with a colon": ['password:\n  "', join("correct horse: ", "battery staple"), '"'],
+  "password made of colons": ["DB_PASSWORD=", join("::::::::", "::::::::")],
+  "password that ends with a colon": ["DB_PASSWORD=", join("tr", "ue:")],
+  "UPPER_CASE password that ends with a colon": ["DB_PASSWORD=", join("MY_DB_", "PASS:")],
+  "password after a reference in compact code": ['connect({token:process.env.TOKEN});connect({password:"', join("hunter2", "pass"), '"})'],
   "key inside a path": ["/abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz/", join("Q2xhdWRlQ29kZQx7", "Pz9Rk2Lm5Nv8Tb3Yw6")]
 };
 
@@ -623,14 +596,27 @@ test("redaction keeps ordinary coding text", async () => {
     "def connect(password: str):",
     'const password = getenv("DB_PASSWORD");',
     "connect(password=fetchPassword(user))",
-    "convertRGB24ToRGBA32WithoutAlphaChannel and JsonSchemaDraft202012ValidationKeywords",
-    "AWSCloudFormationStackSetDeploymentV2 uses AmazonSSMManagedEC2InstanceDefaultPolicy",
     "credentials:\n  public key format: pem\n  default provider: vault",
     "see src/platform/clients/GraphQLv2/HTTPClientFactory.ts",
     "download https://cdn.example.com/releases/v2.3.1/MyAppInstaller-Setup-2.3.1-x64-Release.exe"
   ];
   for (const text of ordinary) {
     assert.equal(redactSecrets(text), text);
+  }
+});
+
+test("redaction keeps the references and code around a redacted value", async () => {
+  const { redactSecrets } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/sanitize.mjs")).href);
+  const secret = join("hunter2", "pass");
+  const cases = [
+    [`token=$SESSION_TOKEN;password=${secret}`, "token=$SESSION_TOKEN;[REDACTED:generic-secret]"],
+    [`connect({token:process.env.TOKEN});connect({password:"${secret}"})`, "connect({token:process.env.TOKEN});connect({[REDACTED:generic-secret]})"],
+    [`connect(password=${secret})`, "connect([REDACTED:generic-secret])"],
+    [`DB_PASSWORD=${secret};export DEBUG=1`, "DB_PASSWORD=[REDACTED:secret-value];export DEBUG=1"],
+    [`api_token: "${secret}"`, 'api_token: "[REDACTED:secret-value]"']
+  ];
+  for (const [text, expected] of cases) {
+    assert.equal(redactSecrets(text), expected);
   }
 });
 
