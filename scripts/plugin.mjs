@@ -1072,7 +1072,20 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  process.stderr.write(`${redactSecrets(error.message)}\n`);
-  process.exitCode = 1;
-});
+// Exit once the command is done and its output is written. Waiting for the event loop to empty
+// is not enough: the vendored SDK clears its request timer only when fetch resolves, so a refused
+// or unresolvable connection left the timer armed and every hook alive for the full request
+// timeout.
+function exitWhenFlushed() {
+  const flushed = [process.stdout, process.stderr].map(
+    (stream) => new Promise((resolve) => stream.write("", () => resolve()))
+  );
+  Promise.all(flushed).then(() => process.exit());
+}
+
+main()
+  .catch((error) => {
+    process.stderr.write(`${redactSecrets(error.message)}\n`);
+    process.exitCode = 1;
+  })
+  .finally(exitWhenFlushed);
