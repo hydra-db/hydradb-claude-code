@@ -5,17 +5,38 @@
 const CREDENTIAL_NAME =
   "[A-Za-z0-9_.-]{0,64}(?:secret|token|passw(?:or)?d|pwd|api[_-]?key|access[_-]?key|private[_-]?key|credentials?)";
 
-// An assigned value: a whole quoted string (spaces and punctuation included), or a bare word.
-const QUOTED_VALUE = String.raw`"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'`;
+// An assigned value: a whole quoted string of 6 or more characters (spaces and punctuation
+// included), or a bare word.
+const QUOTED_VALUE = String.raw`"(?:[^"\\\n]|\\.){6,}"|'(?:[^'\\\n]|\\.){6,}'`;
+const BARE_VALUE = String.raw`[^\s"',;]{6,}`;
+// What follows `name =` or `name:`: the value on the same line, a quoted value on the next line
+// (JSON, code), or an indented bare value on the next line (YAML). A bare value on the next,
+// unindented line belongs to another setting (`DB_PASSWORD=` then `DB_HOST=...`).
+const ASSIGNED_VALUE = String.raw`(?:[ \t]*(${QUOTED_VALUE}|${BARE_VALUE})|[ \t]*\r?\n[ \t]*(${QUOTED_VALUE})|[ \t]*\r?\n[ \t]+(${BARE_VALUE})(?![ \t]*[:=]))`;
 
-// Values that only point at a secret, or show its shape, and stay readable: ${VAR}, $VAR, <key>,
-// {{ secret }}, your-api-key, xxxx, ***, process.env.X, secrets.X, a function call, an
-// UPPER_CASE variable name, or a TypeScript type (`accessToken: string`).
-const REFERENCE_VALUE =
-  /^(?:$|\[REDACTED|\$\{|\$\(|\$[A-Za-z_]|<|\{\{|%[A-Za-z_]|your[-_ ]|x{4}|\*{3}|\.{3}|(?:process\.env|import\.meta\.env|os\.environ|os\.getenv|env|ENV|secrets|vars|System\.getenv)\b|[A-Za-z_$][\w$.]*\(|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$|(?:string|number|boolean|any|unknown|undefined|null|never)$)/i;
+// Values that only show where a secret is or what it looks like stay readable, quoted or not:
+// ${VAR}, $(cmd), <key>, {{ secret }}, %VAR%, your-api-key, xxxx, ***, ...
+const PLACEHOLDER_VALUE = /^(?:$|\[REDACTED|\$\{|\$\(|<|\{\{|%[A-Za-z_]|your[-_ ]|x{4}|\*{3}|\.{3})/i;
+// Unquoted code that reads a secret from somewhere else stays too: $VAR, process.env.X,
+// secrets.X, a function call, a TypeScript type. A quoted value is a literal, so these never
+// apply to it.
+const CODE_REFERENCE =
+  /^(?:\$[A-Za-z_]|(?:process\.env|import\.meta\.env|os\.environ|env|ENV|secrets|vars|config|settings)[.[]|(?:os\.getenv|getenv|System\.getenv)\(|[A-Za-z_$][\w$.]*\(|(?:string|number|boolean|any|unknown|undefined|null|never)$)/;
+// An unquoted UPPER_CASE name with an underscore (`password: DB_PASSWORD`) is a variable. The
+// check is case-sensitive: `correct_horse_battery_staple` is a password.
+const UPPER_CASE_NAME = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/;
 
 function isReference(value) {
-  return REFERENCE_VALUE.test(value.replace(/^["']|["']$/g, "").trim());
+  const quoted = /^["']/.test(value);
+  const inner = (quoted ? value.slice(1, -1) : value).trim();
+  if (PLACEHOLDER_VALUE.test(inner)) return true;
+  return !quoted && (CODE_REFERENCE.test(inner) || UPPER_CASE_NAME.test(inner));
+}
+
+/** The assigned value from the ASSIGNED_VALUE groups, with the text between the separator and it. */
+function assigned(match, groups) {
+  const value = groups.find((group) => group !== undefined);
+  return { value, lead: match.slice(0, match.lastIndexOf(value)) };
 }
 
 const SECRET_PATTERNS = [
@@ -28,9 +49,10 @@ const SECRET_PATTERNS = [
     regex: /\b(?:A3T[A-Z0-9]|AKIA|ASIA|AGPA|AIDA|AROA|AIPA)[A-Z0-9]{16}\b/g
   },
   {
-    // An AWS secret access key is 40 base64 characters; it is found by the word before it.
+    // An AWS secret access key is 40 base64 characters; it is found by the word before it. Any
+    // 32 to 64 character base64 run right after "secret" is treated the same way.
     label: "aws-secret-key",
-    regex: /(\b(?:aws[_-]?)?secret(?:[_-]?access)?(?:[_-]?key)?\b["']?[ \t]*[:=]?[ \t]*["']?)[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+=])/gi,
+    regex: /(\b(?:aws[_-]?)?secret(?:[_-]?access)?(?:[_-]?key)?\b["']?[ \t]*[:=]?[ \t]*["']?)[A-Za-z0-9/+]{32,64}(?![A-Za-z0-9/+=])/gi,
     keep: 1
   },
   { label: "slack", regex: /\bxox[abeoprs]-[A-Za-z0-9-]{10,}/g },
@@ -68,28 +90,44 @@ const SECRET_PATTERNS = [
   },
   {
     label: "generic-secret",
-    regex: new RegExp(String.raw`\b(?:api[_-]?key|secret|password|token)\b[ \t]*[:=][ \t]*(${QUOTED_VALUE}|[^"'\s]{8,})`, "gi"),
-    replace: (match, value) => (isReference(value) ? match : "[REDACTED:generic-secret]")
+    regex: new RegExp(String.raw`\b(?:api[_-]?key|secret|password|token)\b[ \t]*[:=]${ASSIGNED_VALUE}`, "gi"),
+    replace: (match, ...groups) => {
+      const { value } = assigned(match, groups.slice(0, 3));
+      return isReference(value) ? match : "[REDACTED:generic-secret]";
+    }
   },
   {
     label: "secret-value",
-    regex: new RegExp(String.raw`(\b${CREDENTIAL_NAME}["']?[ \t]*[:=][ \t]*)(${QUOTED_VALUE}|[^\s"',;]{6,})`, "gi"),
-    replace: (match, name, value) => {
+    regex: new RegExp(String.raw`\b${CREDENTIAL_NAME}["']?[ \t]*[:=]${ASSIGNED_VALUE}`, "gi"),
+    replace: (match, ...groups) => {
+      const { value, lead } = assigned(match, groups.slice(0, 3));
       if (isReference(value)) return match;
       const quote = /^["']/.test(value) ? value[0] : "";
-      return `${name}${quote}[REDACTED:secret-value]${quote}`;
+      return `${lead}${quote}[REDACTED:secret-value]${quote}`;
     }
   }
 ];
 
 // A run of 32 or more key characters that mixes upper case, lower case and digits and looks
 // random is treated as a credential even with no name next to it. Git hashes and UUIDs (no upper
-// case) and long identifiers (no digits, or too regular) stay. `/` splits runs, so file paths
-// and URLs are judged segment by segment; a 40-character run that contains `/` or `+` (the AWS
-// secret key shape) is judged whole.
-const LONG_TOKEN = /(?<![A-Za-z0-9+_-])[A-Za-z0-9+_-]{32,}={0,2}(?![A-Za-z0-9+_=-])/g;
-const SLASHED_KEY = /(?<![A-Za-z0-9+/=_-])(?=[A-Za-z0-9+]*[/+])[A-Za-z0-9+/]{40}(?![A-Za-z0-9+/=_-])/g;
+// case) and long identifiers (no digits, or too regular) stay. Integrity digests (sha512-...) are
+// skipped whole. A run with `/` is judged whole when it looks like Base64 and not like a path:
+// a path has a `/` at its start, a short segment between slashes, or a file name at its end.
+const ENTROPY_SCAN = new RegExp(
+  [
+    String.raw`(\bsha(?:1|256|384|512)-[A-Za-z0-9+/]+={0,2})`,
+    String.raw`(?<![A-Za-z0-9+/=_.-])([A-Za-z0-9+/]{32,}={0,2})(?![A-Za-z0-9+/=_-]|\.[A-Za-z])`,
+    String.raw`(?<![A-Za-z0-9+_-])([A-Za-z0-9+_-]{32,}={0,2})(?![A-Za-z0-9+_=-])`
+  ].join("|"),
+  "g"
+);
 const MIN_TOKEN_ENTROPY = 4.3;
+
+function looksLikePath(token) {
+  if (!token.includes("/")) return false;
+  const segments = token.split("/");
+  return segments.some((segment) => segment.length < 4) || segments.every((segment) => /^[A-Za-z][a-z]/.test(segment));
+}
 
 function shannonEntropy(text) {
   const counts = new Map();
@@ -173,8 +211,14 @@ export function redactSecrets(text) {
     );
   }
 
-  const unlessOrdinary = (token) => (looksRandom(token) ? "[REDACTED:high-entropy]" : token);
-  return redacted.replace(SLASHED_KEY, unlessOrdinary).replace(LONG_TOKEN, unlessOrdinary);
+  return redacted.replace(ENTROPY_SCAN, (match, digest, slashed, plain) => {
+    if (digest) return match;
+    if (slashed && looksLikePath(slashed)) {
+      // Judge each segment on its own.
+      return slashed.replace(/[^/]{32,}/g, (segment) => (looksRandom(segment) ? "[REDACTED:high-entropy]" : segment));
+    }
+    return looksRandom(slashed ?? plain) ? "[REDACTED:high-entropy]" : match;
+  });
 }
 
 export function wasRedacted(original, redacted) {

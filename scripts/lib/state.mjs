@@ -159,44 +159,56 @@ async function readStateFile(dataDir) {
 export async function writeState(dataDir, state, { removedFilePaths = [] } = {}) {
   await ensureDataDir(dataDir);
   const statePath = path.join(dataDir, "state.json");
-  await withStateLock(statePath, () => mergeAndWrite(dataDir, statePath, state, removedFilePaths));
+  await withLock(`${statePath}.lock`, STATE_LOCK, () => mergeAndWrite(dataDir, statePath, state, removedFilePaths));
 }
 
-// A write takes milliseconds, so a lock this old belongs to a writer that died or hung. A waiter
-// waits longer than that, so it takes over a dead writer's lock before it gives up.
-const LOCK_STALE_MS = 10000;
-const LOCK_WAIT_MS = 15000;
+// state.json: a write takes milliseconds, so a lock older than 10 s belongs to a writer that died
+// or hung. A waiter waits longer than that, so it takes over a dead writer's lock before it gives up.
+const STATE_LOCK = { staleMs: 10000, waitMs: 15000, what: "state.json" };
+// Workspace sync: one sync uploads, deletes and records its files at a time. A sync may run for
+// the length of a host's background hook (120 s), so its lock is stale only after that.
+const SYNC_LOCK = { staleMs: 150000, waitMs: 110000, what: "workspace sync" };
+
+/**
+ * Run `work` while this process holds the workspace-sync lock of `dataDir`. Two syncs that
+ * overlap (a session-start sync and a file-edit sync, or two edits of one file) could otherwise
+ * upload an older version last, or delete chunks the other one just uploaded. Callers read
+ * state.json inside `work`, so they start from what the previous sync recorded.
+ */
+export async function withWorkspaceSyncLock(dataDir, work) {
+  await ensureDataDir(dataDir);
+  return withLock(path.join(dataDir, "workspace-sync.lock"), SYNC_LOCK, work);
+}
 
 // Parallel sessions (two terminals, a hook and a command) write state.json at the same time.
 // writeState reads the file, merges, and renames a new file over it; without a lock, a writer
-// that read before another writer's rename replaces that write, and its turns are lost. The lock
-// is a file created with O_EXCL next to state.json that holds its owner's pid and a random token,
-// so it works between processes and only its owner removes it.
-async function withStateLock(statePath, write) {
-  const lockPath = `${statePath}.lock`;
+// that read before another writer's rename replaces that write, and its turns are lost. A lock is
+// a file created with O_EXCL that holds its owner's pid and a random token, so it works between
+// processes and only its owner removes it.
+async function withLock(lockPath, { staleMs, waitMs, what }, work) {
   const token = `${process.pid}:${crypto.randomUUID()}`;
-  const deadline = Date.now() + LOCK_WAIT_MS;
+  const deadline = Date.now() + waitMs;
   let locked = false;
-  while (!locked) {
+  for (;;) {
     try {
       await fs.writeFile(lockPath, token, { flag: "wx" });
       locked = true;
       break;
     } catch (error) {
       if (error?.code !== "EEXIST") {
-        break; // the folder does not allow a lock file at all; write as before
+        break; // the folder does not allow a lock file at all; run as before
       }
     }
-    if (await removeAbandonedLock(lockPath)) {
-      continue;
-    }
+    const removed = await removeAbandonedLock(lockPath, staleMs);
     if (Date.now() > deadline) {
-      throw new Error(`state.json is locked by another HydraDB process (${lockPath}); this update was not saved`);
+      throw new Error(`${what} is locked by another HydraDB process (${lockPath}); this update was not saved`);
     }
-    await sleep(5 + Math.floor(Math.random() * 20));
+    if (!removed) {
+      await sleep(5 + Math.floor(Math.random() * 20));
+    }
   }
   try {
-    return await write();
+    return await work();
   } finally {
     if (locked) {
       await removeIfOwned(lockPath, token);
@@ -204,11 +216,15 @@ async function withStateLock(statePath, write) {
   }
 }
 
+// The lock's text, MISSING when there is no lock file, or UNREADABLE.
+const MISSING = Symbol("missing");
+const UNREADABLE = Symbol("unreadable");
+
 async function readLock(lockPath) {
   try {
     return await fs.readFile(lockPath, "utf8");
-  } catch {
-    return null;
+  } catch (error) {
+    return error?.code === "ENOENT" ? MISSING : UNREADABLE;
   }
 }
 
@@ -219,7 +235,10 @@ async function removeIfOwned(lockPath, token) {
 }
 
 function ownerIsGone(owner) {
-  const pid = Number.parseInt(String(owner).split(":")[0], 10);
+  if (typeof owner !== "string") {
+    return false;
+  }
+  const pid = Number.parseInt(owner.split(":")[0], 10);
   if (!Number.isInteger(pid) || pid <= 0) {
     return false;
   }
@@ -231,32 +250,38 @@ function ownerIsGone(owner) {
   }
 }
 
-// Remove the lock when its owner process is gone or it is older than LOCK_STALE_MS. Only one
-// waiter does this at a time (it holds `<lock>.takeover`), and it removes the lock only if it
-// still holds the same owner it judged, so it never removes a lock another waiter just took.
-async function removeAbandonedLock(lockPath) {
+// Remove the lock when its owner process is gone or it is older than `staleMs` (an unreadable
+// lock is judged by age only). Only one waiter does this at a time (it holds `<lock>.takeover`),
+// and it removes the lock only if it still finds the same lock it judged, so it never removes a
+// lock another waiter just took. Returns true when the lock is gone.
+async function removeAbandonedLock(lockPath, staleMs) {
   const owner = await readLock(lockPath);
-  if (owner === null) {
-    return true; // released meanwhile; try again at once
+  if (owner === MISSING) {
+    return true; // released meanwhile
   }
   const stat = await fs.stat(lockPath).catch(() => null);
-  const stale = stat ? Date.now() - stat.mtimeMs > LOCK_STALE_MS : false;
+  if (!stat) {
+    return true;
+  }
+  const stale = Date.now() - stat.mtimeMs > staleMs;
   if (!stale && !ownerIsGone(owner)) {
     return false;
   }
   const takeoverPath = `${lockPath}.takeover`;
   try {
-    await fs.writeFile(takeoverPath, owner, { flag: "wx" });
+    await fs.writeFile(takeoverPath, String(process.pid), { flag: "wx" });
   } catch {
     // Another waiter is taking it over. A takeover file is left only by a waiter that died.
     const takeover = await fs.stat(takeoverPath).catch(() => null);
-    if (takeover && Date.now() - takeover.mtimeMs > LOCK_STALE_MS) {
+    if (takeover && Date.now() - takeover.mtimeMs > STATE_LOCK.staleMs) {
       await fs.rm(takeoverPath, { force: true });
     }
     return false;
   }
   try {
-    if ((await readLock(lockPath)) === owner) {
+    const again = await fs.stat(lockPath).catch(() => null);
+    const same = again && again.mtimeMs === stat.mtimeMs && (await readLock(lockPath)) === owner;
+    if (same) {
       await fs.rm(lockPath, { force: true });
     }
   } finally {
@@ -273,16 +298,16 @@ async function mergeAndWrite(dataDir, statePath, state, removedFilePaths) {
 
   const sessions = { ...(current.sessions || {}) };
   for (const [sessionId, next] of Object.entries(state.sessions || {})) {
-    if (!(sessionId in sessions)) {
-      sessions[sessionId] = mergeSession({}, next);
-    } else if (changed("sessions", sessionId, next)) {
-      sessions[sessionId] = mergeSession(sessions[sessionId], next);
+    if (changed("sessions", sessionId, next)) {
+      sessions[sessionId] = mergeSession(sessions[sessionId] || {}, next);
     }
   }
 
+  // An entry this writer did not change keeps the disk value, also when it is gone from disk:
+  // a full sync that removed a file's record must not get it back from an older reader.
   const files = { ...(current.files || {}) };
   for (const [filePath, entry] of Object.entries(state.files || {})) {
-    if (!(filePath in files) || changed("files", filePath, entry)) {
+    if (changed("files", filePath, entry)) {
       files[filePath] = entry;
     }
   }
@@ -299,7 +324,8 @@ async function mergeAndWrite(dataDir, statePath, state, removedFilePaths) {
   }
   next.files = files;
   next.sessions = sessions;
-  next.lastSessionId = next.lastSessionId || "";
+  // The session of the latest hook to write, as before: a writer that names one always sets it.
+  next.lastSessionId = state.lastSessionId || next.lastSessionId || "";
 
   const tempPath = `${statePath}.${process.pid}.${Date.now()}.tmp`;
   await fs.writeFile(tempPath, `${JSON.stringify(next, null, 2)}\n`, "utf8");

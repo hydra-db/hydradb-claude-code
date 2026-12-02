@@ -108,7 +108,7 @@ function fakeRunner() {
     [
       "#!/usr/bin/env bash",
       'input="$(cat)"',
-      'echo "start $1 $input" >> "$FAKE_LOG"',
+      'echo "start $1 $input${FAKE_LATE:+ late=$FAKE_LATE}" >> "$FAKE_LOG"',
       'sleep "${FAKE_SLEEP:-0}"',
       'echo "end $1 $input" >> "$FAKE_LOG"',
       'printf \'{"hookSpecificOutput":{"additionalContext":"ctx for %s"}}\\n\' "$input"'
@@ -195,6 +195,25 @@ test("a recall's time limit includes the time it waits behind a capture", async 
   assert.deepEqual(readLog(fake.log), ["start stop turn-1", "end stop turn-1"], "the expired recall never started");
 });
 
+test("a prompt whose recall time ran out is still recorded, after the capture, without recall", async () => {
+  const { createEngineRunner, whenIdle } = await runnerModule();
+  const fake = fakeRunner();
+  const runner = createEngineRunner({
+    runner: fake.script,
+    env: () => ({ ...CLEAN_ENV, FAKE_LOG: fake.log, FAKE_SLEEP: "1" }),
+    recallTimeoutMs: 300
+  });
+  runner.start("stop", "turn-1", { lane: "turn:d" });
+  assert.equal(await runner.run("user-prompt-submit", "turn-2", { lane: "turn:d", late: { FAKE_LATE: "no-recall" } }), "");
+  await whenIdle();
+  assert.deepEqual(readLog(fake.log), [
+    "start stop turn-1",
+    "end stop turn-1",
+    "start user-prompt-submit turn-2 late=no-recall",
+    "end user-prompt-submit turn-2"
+  ]);
+});
+
 test("background runs with no lane start at once", async () => {
   const { createEngineRunner, whenIdle } = await runnerModule();
   const fake = fakeRunner();
@@ -278,6 +297,80 @@ test("a lock left by a process that exited is taken over at once", async () => {
   assert.ok(!fs.existsSync(path.join(dataDir, "state.json.lock")));
 });
 
+test("a file record that a sync removed is not put back by an older reader", async () => {
+  const { readState, writeState } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/state.mjs")).href);
+  const dataDir = tempDir("removed");
+  const seed = await readState(dataDir);
+  seed.files["/w/gone.md"] = { digest: "x", relPath: "gone.md" };
+  await writeState(dataDir, seed);
+  const older = await readState(dataDir);
+  const sync = await readState(dataDir);
+  delete sync.files["/w/gone.md"];
+  await writeState(dataDir, sync, { removedFilePaths: ["/w/gone.md"] });
+  older.sessions.s = { turns: [{ user: "u" }], turnsUpdatedAt: new Date().toISOString() };
+  await writeState(dataDir, older);
+  const state = JSON.parse(fs.readFileSync(path.join(dataDir, "state.json"), "utf8"));
+  assert.equal(state.files["/w/gone.md"], undefined);
+  assert.equal(state.sessions.s.turns.length, 1);
+});
+
+test("the last writer that names a session sets lastSessionId", async () => {
+  const { readState, writeState } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/state.mjs")).href);
+  const dataDir = tempDir("last-session");
+  const seed = await readState(dataDir);
+  seed.lastSessionId = "A";
+  await writeState(dataDir, seed);
+  const stopA = await readState(dataDir);
+  const stopB = await readState(dataDir);
+  stopB.lastSessionId = "B";
+  await writeState(dataDir, stopB);
+  stopA.lastSessionId = "A";
+  await writeState(dataDir, stopA);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dataDir, "state.json"), "utf8")).lastSessionId, "A");
+});
+
+test("an old lock that cannot be read is taken over", async () => {
+  const { readState, writeState } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/state.mjs")).href);
+  const dataDir = tempDir("unreadable-lock");
+  const lock = path.join(dataDir, "state.json.lock");
+  fs.writeFileSync(lock, "1:x", { mode: 0o000 });
+  const old = new Date(Date.now() - 60000);
+  fs.utimesSync(lock, old, old);
+  const state = await readState(dataDir);
+  state.lastSessionId = "after";
+  const started = Date.now();
+  await writeState(dataDir, state);
+  assert.ok(Date.now() - started < 2000, `the write waited ${Date.now() - started} ms`);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dataDir, "state.json"), "utf8")).lastSessionId, "after");
+});
+
+test("workspace syncs in parallel processes run one at a time", async () => {
+  const dataDir = tempDir("sync-lock");
+  const log = path.join(dataDir, "log.txt");
+  const stateUrl = pathToFileURL(path.join(ROOT, "scripts/lib/state.mjs")).href;
+  const worker = `
+    import fs from "node:fs";
+    const { withWorkspaceSyncLock } = await import(${JSON.stringify(stateUrl)});
+    const [dir, log, id] = process.argv.slice(1);
+    await withWorkspaceSyncLock(dir, async () => {
+      fs.appendFileSync(log, "in " + id + "\\n");
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      fs.appendFileSync(log, "out " + id + "\\n");
+    });`;
+  await Promise.all(
+    ["1", "2", "3"].map(
+      (id) =>
+        new Promise((resolve, reject) =>
+          execFile(process.execPath, ["--input-type=module", "-e", worker, dataDir, log, id], (error) => (error ? reject(error) : resolve()))
+        )
+    )
+  );
+  const lines = fs.readFileSync(log, "utf8").trim().split("\n");
+  for (let i = 0; i < lines.length; i += 2) {
+    assert.equal(lines[i].replace("in ", ""), lines[i + 1].replace("out ", ""), `overlapping syncs: ${lines.join(", ")}`);
+  }
+});
+
 // ---- secret redaction --------------------------------------------------------------------
 
 // Built at run time so the source holds no complete credential.
@@ -285,6 +378,7 @@ const join = (...parts) => parts.join("");
 const SECRETS = {
   "AWS secret key after a keyword": ["aws_secret_access_key = ", "wJalrXUtnrFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"],
   "AWS secret key after 'secret'": ["my AKIA key and secret ", join("Zq4vR8tY2uI6oP0aS3dF", "7gH1jK5lX9cV2bN6mQ8w")],
+  "slashed secret after 'secret'": ["secret ", "wJalrXUtnrFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"],
   "AWS secret key in .env": ["AWS_SECRET_ACCESS_KEY=", join("Lm3nB5vC7xZ9aS1dF3gH", "5jK7lQ9wE1rT3yU5iO7p")],
   "database URL password": ["postgres://admin:", "hunter2pass", "@db.internal:5432/prod"],
   "MySQL URL password in .env": ["DATABASE_URL=mysql://root:", "toor-Pa55", "@10.0.0.5/app"],
@@ -312,7 +406,14 @@ const SECRETS = {
   "lowercase basic header": ["authorization: basic ", "YWRtaW46aHVudGVyMnBhc3N3b3Jk"],
   "URL password with no user name": ["redis://:", "hunter2pass", "@cache.internal:6379/0"],
   "Stripe webhook secret": ["", join("whsec_", "0123456789abcdef0123456789abcdef")],
-  "AWS-shaped key with no name": ["key ", join("Zq4vR8tY/I6oP0aS3dF7", "+H1jK5lX9cV2bN6mQ8wE")]
+  "AWS-shaped key with no name": ["key ", join("Zq4vR8tY/I6oP0aS3dF7", "+H1jK5lX9cV2bN6mQ8wE")],
+  "44-character Base64 key with a slash": ["value ", join("Q7vN2bR9tL4xK8mP3zH6", "/cD1fJ5sA0wE4uY9oV2gT8==")],
+  "lowercase password with underscores": ["db_password=", "correct_horse_battery_staple"],
+  "quoted lowercase password with underscores": ['db_password="', "summer_2026_winter", '"'],
+  "password that starts with env-": ["DB_PASSWORD=", "env-prod-hunter2"],
+  "JSON password on the next line": ['{"db_password":\n"', "hunter2pass", '"}'],
+  "code password on the next line": ["const password =\n  \"", "hunter2pass", '";'],
+  "YAML password on the next line": ["db:\n  password:\n    ", "hunter2pass-yaml", "\n  host: db"]
 };
 
 test("redaction removes every common secret shape before text leaves the machine", async () => {
@@ -346,6 +447,9 @@ test("redaction keeps ordinary coding text", async () => {
     "password: ${DB_PASSWORD}",
     "db_password: DB_PASSWORD_FROM_VAULT",
     "DB_PASSWORD=\nDB_HOST=db.internal",
+    'const token = "if";',
+    '"integrity": "sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg=="',
+    "password:\n  DB_PASSWORD_FROM_VAULT",
     "see src/platform/clients/GraphQLv2/HTTPClientFactory.ts",
     "download https://cdn.example.com/releases/v2.3.1/MyAppInstaller-Setup-2.3.1-x64-Release.exe"
   ];
@@ -414,6 +518,41 @@ test("workspace sync uploads a file again when redaction would now change its st
   });
   assert.equal(uploaded.length, 1, `uploaded: ${JSON.stringify(uploaded)}`);
   assert.match(JSON.stringify(uploaded), /deploy\.md/);
+});
+
+test("a sync that reaches its file limit defers the other files and deletes none of them", async () => {
+  const { syncWorkspace } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/workspace-sync.mjs")).href);
+  const project = tempDir("limit");
+  const files = ["a.md", "b.md", "c.md"];
+  for (const file of files) fs.writeFileSync(path.join(project, file), `# ${file}\n\nnew text for ${file}\n`);
+  const state = {
+    files: Object.fromEntries(files.map((file) => [path.join(project, file), { digest: "old", relPath: file, target: "memory", chunkCount: 1 }])),
+    sessions: {},
+    lastSessionId: "",
+    lastRecall: null
+  };
+  const deleted = [];
+  let uploads = 0;
+  await syncWorkspace({
+    client: {
+      tenantId: "db",
+      subTenantId: "",
+      addMemories: async (batch) => ((uploads += batch.length), { acceptedIds: batch.map((item) => item.source_id), failedIds: [] }),
+      uploadKnowledge: async () => ({ acceptedIds: [], failedIds: [] }),
+      deleteKnowledge: async (ids) => (deleted.push(...ids), { deletedIds: ids, failedIds: [] }),
+      deleteMemories: async (ids) => (deleted.push(...ids), { deletedIds: ids, failedIds: [] })
+    },
+    config: {
+      includeGlobs: ["**/*.md"], excludeGlobs: [], maxFileSizeBytes: 1e6, maxFilesPerSync: 1, maxMemoryCharsPerChunk: 1e6,
+      maxMemoryChunksPerFile: 1, ingestionMode: "memory", writeTimeoutMs: 15000, userName: "", workspaceMemoryCustomInstructions: ""
+    },
+    projectRoot: project,
+    workspaceName: "limit",
+    state
+  });
+  assert.equal(uploads, 1);
+  assert.deepEqual(deleted, []);
+  assert.equal(Object.keys(state.files).length, 3);
 });
 
 // ---- configuration from the environment only -----------------------------------------------

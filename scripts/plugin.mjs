@@ -14,7 +14,7 @@ import {
   HydraClient
 } from "./lib/hydra-client.mjs";
 import { redactSecrets, wasRedacted } from "./lib/sanitize.mjs";
-import { readState, writeState } from "./lib/state.mjs";
+import { readState, withWorkspaceSyncLock, writeState } from "./lib/state.mjs";
 import { extractPathsFromToolInput, syncWorkspace } from "./lib/workspace-sync.mjs";
 
 async function pathExists(filePath) {
@@ -418,23 +418,34 @@ async function handleSessionStart() {
   emitHookContext("SessionStart", additionalContext);
 }
 
+// Run one workspace sync while holding the workspace-sync lock, from the state the previous sync
+// recorded. Overlapping syncs (session start, file edits, a manual ingest) could otherwise upload
+// an older version of a file last, or delete chunks another sync just uploaded.
+async function syncWorkspaceLocked(runtime, options = {}) {
+  return withWorkspaceSyncLock(runtime.dataDir, async () => {
+    const state = await readState(runtime.dataDir);
+    const summary = await syncWorkspace({
+      client: runtime.client,
+      config: runtime.configResult.config,
+      projectRoot: runtime.configResult.projectRoot,
+      workspaceName: runtime.configResult.workspaceName,
+      state,
+      ...options
+    });
+    await writeState(runtime.dataDir, state, { removedFilePaths: removedPaths(summary) });
+    return summary;
+  });
+}
+
 async function handleSessionSyncHook() {
   const runtime = await getRuntime();
-  const { client, configResult, state, dataDir } = runtime;
+  const { client, configResult } = runtime;
 
   if (!client || !configResult.config.autoIngest) {
     return;
   }
 
-  const syncSummary = await syncWorkspace({
-    client,
-    config: configResult.config,
-    projectRoot: configResult.projectRoot,
-    workspaceName: configResult.workspaceName,
-    state
-  });
-  await writeState(dataDir, state, { removedFilePaths: removedPaths(syncSummary) });
-  assertSyncComplete(syncSummary);
+  assertSyncComplete(await syncWorkspaceLocked(runtime));
 }
 
 async function handleUserPromptSubmit() {
@@ -649,7 +660,7 @@ async function handleStop() {
 async function handlePostToolUse() {
   const input = await readStdinJson();
   const runtime = await getRuntime();
-  const { client, configResult, state, dataDir } = runtime;
+  const { client, configResult } = runtime;
 
   if (!client || !configResult.config.autoIngest) {
     return;
@@ -660,17 +671,7 @@ async function handlePostToolUse() {
     return;
   }
 
-  const syncSummary = await syncWorkspace({
-    client,
-    config: configResult.config,
-    projectRoot: configResult.projectRoot,
-    workspaceName: configResult.workspaceName,
-    state,
-    candidatePaths: paths
-  });
-
-  await writeState(dataDir, state);
-  assertSyncComplete(syncSummary);
+  assertSyncComplete(await syncWorkspaceLocked(runtime, { candidatePaths: paths }));
 }
 
 function usage() {
@@ -944,15 +945,7 @@ async function handleSyncWorkspace(args) {
     throw new Error("HydraDB is not configured");
   }
 
-  const summary = await syncWorkspace({
-    client: runtime.client,
-    config: runtime.configResult.config,
-    projectRoot: runtime.configResult.projectRoot,
-    workspaceName: runtime.configResult.workspaceName,
-    state: runtime.state,
-    force
-  });
-  await writeState(runtime.dataDir, runtime.state, { removedFilePaths: removedPaths(summary) });
+  const summary = await syncWorkspaceLocked(runtime, { force });
 
   if (jsonMode) {
     emitJson(summary);

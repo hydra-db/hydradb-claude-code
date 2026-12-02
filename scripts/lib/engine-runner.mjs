@@ -118,19 +118,24 @@ export function createEngineRunner({
   return {
     /**
      * Run the engine and resolve with its stdout, after the runs already in `lane`. The time
-     * limit counts from this call, so time spent waiting behind a capture is part of it; a run
-     * whose time is up before its turn comes is not started.
+     * limit counts from this call, so time spent waiting behind a capture is part of it. A run
+     * whose time is up before its turn comes is not awaited; with `late`, it still runs in its
+     * place in the lane, in the background, with those variables added (for a prompt: record it
+     * for the turn's capture, but skip the recall nobody waits for).
      * @param {string} subcommand the engine subcommand, for example user-prompt-submit
      * @param {string} stdin the hook JSON for the engine
-     * @param {{ lane?: string, env?: NodeJS.ProcessEnv }} [options]
+     * @param {{ lane?: string, env?: NodeJS.ProcessEnv, late?: NodeJS.ProcessEnv }} [options]
      * @returns {Promise<string>} stdout, or "" when the time limit was reached
      */
-    run(subcommand, stdin, { lane, env: runEnv } = {}) {
+    run(subcommand, stdin, { lane, env: runEnv, late } = {}) {
       const deadline = Date.now() + recallTimeoutMs;
       const runEnvironment = runEnv ?? env();
       const queued = enqueue(lane, () => {
         const remaining = deadline - Date.now();
-        return remaining > 0 ? spawnEngine(runner, subcommand, stdin, runEnvironment, remaining, false) : Promise.resolve("");
+        if (remaining > 0) {
+          return spawnEngine(runner, subcommand, stdin, runEnvironment, remaining, false);
+        }
+        return late ? spawnEngine(runner, subcommand, stdin, { ...runEnvironment, ...late }, backgroundTimeoutMs, true) : Promise.resolve("");
       });
       let timer;
       const timeUp = new Promise((resolve) => {
