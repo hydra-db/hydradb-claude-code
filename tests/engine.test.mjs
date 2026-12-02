@@ -213,3 +213,63 @@ test("parallel writers to state.json lose no session's turns", async () => {
   assert.equal(Object.keys(state.files).length, 3000);
   assert.ok(!fs.existsSync(path.join(dataDir, "state.json.lock")), "the lock is released");
 });
+
+// ---- secret redaction --------------------------------------------------------------------
+
+// Built at run time so the source holds no complete credential.
+const join = (...parts) => parts.join("");
+const SECRETS = {
+  "AWS secret key after a keyword": ["aws_secret_access_key = ", "wJalrXUtnrFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"],
+  "AWS secret key after 'secret'": ["my AKIA key and secret ", join("Zq4vR8tY2uI6oP0aS3dF", "7gH1jK5lX9cV2bN6mQ8w")],
+  "AWS secret key in .env": ["AWS_SECRET_ACCESS_KEY=", join("Lm3nB5vC7xZ9aS1dF3gH", "5jK7lQ9wE1rT3yU5iO7p")],
+  "database URL password": ["postgres://admin:", "hunter2pass", "@db.internal:5432/prod"],
+  "MySQL URL password in .env": ["DATABASE_URL=mysql://root:", "toor-Pa55", "@10.0.0.5/app"],
+  "Slack bot token": ["slack ", join("xoxb-", "2817364509123-2817364509456-", "Qw7Er9Ty2Ui4Op6As8Df0Gh")],
+  "Slack user token": ["", join("xoxp-", "2817364509123-2817364509456-2817364509789-", "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6")],
+  "Slack webhook": ["", join("https://hooks.slack.com/services/", "T0A1B2C3D/B4E5F6G7H/", "Zx9Yw8Vu7Ts6Rq5Po4Nm3Lk2")],
+  "GitHub fine-grained token": ["", join("github_pat_", "11ABCDEFG0aBcDeFgHiJkL_", "mNoPqRsTuVwXyZ0123456789aBcDeFgHiJkLmNoPqRsTuVwXyZ012345678")],
+  "Stripe live key": ["", join("sk_live_", "51HcXkLmN0pQrStUvWxYz012345")],
+  "Stripe restricted key in .env": ["STRIPE_KEY=", join("rk_live_", "51HcXkLmN0pQrStUvWxYz9876")],
+  "Google API key": ["", join("AIza", "SyD-9tSrke72PouQMnMX-a7eZSW0jkFMBWY")],
+  "OpenAI project key": ["", join("sk-proj-", "Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4zAb7cDe0fGh3iJk6lMn9oPq")],
+  "npm token": ["", join("npm_", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8")],
+  "token in .env": ["MY_SERVICE_TOKEN=", "8f3b2c1d9e7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c"],
+  "password in JSON": ['{"db_password": "', "Corr3ct-Horse-Battery", '"}'],
+  "basic auth header": ["Authorization: Basic ", "YWRtaW46aHVudGVyMnBhc3N3b3Jk"],
+  "high-entropy value with no name": ["the value is ", join("Q2xhdWRlQ29kZQ", "x7Pz9Rk2Lm5Nv8Tb3Yw6")],
+  // Already covered before; kept so a change does not lose them.
+  "AWS access key": ["", join("AKIA", "IOSFODNN7EXAMPLE")],
+  "GitHub classic token": ["", join("ghp_", "R7xK2mQ9vL4nT8wB3cF6hJ1pS5dG0aZ2yE4u")],
+  "JWT bearer": ["Authorization: Bearer ", join("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.", "eyJzdWIiOiIxMjM0NTY3ODkwIn0.", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c")],
+  "private key": [join("-----BEGIN ", "RSA PRIVATE KEY-----\n"), "MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7MhgHcTz6sE2I2yPB", join("\n-----END ", "RSA PRIVATE KEY-----")]
+};
+
+test("redaction removes every common secret shape before text leaves the machine", async () => {
+  const { redactSecrets } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/sanitize.mjs")).href);
+  const leaks = [];
+  for (const [name, [before, secret, after = ""]] of Object.entries(SECRETS)) {
+    const redacted = redactSecrets(`${before}${secret}${after}`);
+    if (redacted.includes(secret)) leaks.push(`${name}: ${redacted}`);
+    else assert.match(redacted, /\[REDACTED:[a-z-]+\]/, name);
+  }
+  assert.deepEqual(leaks, []);
+});
+
+test("redaction keeps ordinary coding text", async () => {
+  const { redactSecrets } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/sanitize.mjs")).href);
+  const ordinary = [
+    "commit 9f2c4e1a7b3d5f6e8a0c2b4d6f8e0a1c3b5d7f9e fixed the build",
+    "request id 3f2504e0-4f89-11d3-9a0c-0305e82c3301 failed",
+    "see src/components/settings/AccountSettingsPanel.tsx line 42",
+    "the password policy requires 12 characters and one digit",
+    "clone https://github.com/hydra-db/hydradb-claude-code.git and run make check",
+    "connect with postgres://localhost:5432/app_development",
+    "const tokenizer = createTokenizer(); const author = 'Jonathan Smith';",
+    "set HYDRADB_API_KEY in your shell, then run /hydradb:status",
+    "useCallbackWithDependencyTrackingAndMemoizationSupport is a long name",
+    "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU= is the integrity value"
+  ];
+  for (const text of ordinary) {
+    assert.equal(redactSecrets(text), text);
+  }
+});

@@ -45,7 +45,7 @@ The plugin now warns about mismatched `ingestionMode` and `searchMode`, but it s
 
 ### Redaction is heuristic
 
-Secret filtering catches many common tokens and key shapes, but no regex-only approach is perfect. Users should still avoid broadly syncing sensitive workspaces unless they understand the risk.
+Secret filtering catches many common tokens and key shapes: provider API keys (Anthropic, OpenAI, GitHub, Slack, Stripe, Google, npm), AWS access and secret keys, JWTs, `Bearer` and `Basic` auth values, private key blocks, passwords in URLs, values of credential-named settings (`*_TOKEN=`, `*_SECRET=`, `password:`), and long random-looking strings. No regex-only approach is perfect. Users should still avoid broadly syncing sensitive workspaces unless they understand the risk.
 
 ## Recommended safer defaults
 
