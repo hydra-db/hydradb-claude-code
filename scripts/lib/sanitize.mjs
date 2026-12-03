@@ -311,16 +311,6 @@ const SECRET_PATTERNS = [
     keep: 1
   },
   {
-    // `name==x`, `name===x` or `name=>x` right after a credential name: a dotenv value that starts
-    // with `=` or `>` (`DB_PASSWORD==x`), or a compact comparison or arrow. The text cannot tell
-    // them apart, so the rest of the line is redacted (fail closed), unless the other side is
-    // `undefined`, `null`, `true`, `false` or the same name (`token=>token.id`). One pass, no
-    // rescan: the match ends at the line end.
-    label: "secret-value",
-    regex: new RegExp(String.raw`(\b(${CREDENTIAL_NAME})["']?(?:===|==(?!=)|=>))(?!(?:undefined|null|true|false)\b|\2\b)[^\n]+`, "g"),
-    keep: 1
-  },
-  {
     label: "generic-secret",
     regex: new RegExp(String.raw`\b${anyCase("(?:api[_-]?key|secret|password|token)")}\b${SEPARATOR}${ASSIGNED_VALUE}`, "gm"),
     replace: (match, ...groups) => {
@@ -341,6 +331,18 @@ const SECRET_PATTERNS = [
       const outside = /^["']/.test(value) ? NO_BRACKETS : bracketsBefore(groups[3], groups[4]);
       return `${lead}${replaceAssigned(value, "[REDACTED:secret-value]", outside, valueKind(match, lead, groups[3], groups[4]))}`;
     }
+  },
+  {
+    // `name==x`, `name===x` or `name=>x` right after a credential name: a dotenv value that starts
+    // with `=` or `>` (`DB_PASSWORD==x`), or a compact comparison or arrow. The text cannot tell
+    // them apart, so the rest of the line is redacted (fail closed), unless the other side is a
+    // whole `undefined`, `null`, `true` or `false` (a space, `)`, `]`, `;`, `,`, `&`, `|` or the
+    // line end follows it; `==true-x` is a value), or an arrow body that reads a member of the
+    // same name (`token=>token.id`). One pass, no rescan: the match ends at the line end. It runs
+    // after the assignment rules, so a quoted value that holds `token==` is already redacted.
+    label: "secret-value",
+    regex: new RegExp(String.raw`(\b(${CREDENTIAL_NAME})["']?(?:===|==(?!=)|=>))(?!(?:undefined|null|true|false)(?:[ \t)\];,&|\r\n]|$)|(?<==>)\2[.[])[^\n]+`, "g"),
+    keep: 1
   }
 ];
 
