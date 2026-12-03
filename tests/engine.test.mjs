@@ -609,6 +609,8 @@ const SECRETS = {
   "second quoted password after a quoted tail": ['DB_PASSWORD="first"==x;API_TOKEN="', join("hunter2", "pass"), '"'],
   "quoted password after a reference on an object line": ['token: process.env.T, password: "', join("hunter2", "pass"), '"'],
   "next-line YAML passphrase": ["password:\n  true ", join("hunter2", "pass")],
+  "YAML value with an assignment-like word": ['db_password: x y="', join("hunter2", "pass"), '"'],
+  "YAML value with a credential-like word": ['password: abc api_token="', join("hunter2", "pass"), '"'],
   "call-shaped YAML password with a comment": ["password: ", join("hunter(", "2pass)"), " # rotate"],
   "YAML password after a reference and an upper-case command word": ["password: $X;ECHO-", join("hunter2", "pass")],
   "YAML password after a boolean and an upper-case command word": ["password: true;ECHO;", join("hunter2", "pass")],

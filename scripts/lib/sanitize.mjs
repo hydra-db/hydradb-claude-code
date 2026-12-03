@@ -56,11 +56,11 @@ const SEPARATOR = String.raw`(?:[ \t]*:|=(?![=>])|[ \t]+=(?![=>]))`;
 // A quoted value takes a bare tail that starts with `=` and touches it (`"token"==rest` is one
 // shell word), and a bare value that ends with `=` takes a quoted part that touches it
 // (`password=="x"`); both stop where a bare value stops. A YAML key that starts its line
-// (`password: correct horse battery`) takes more words, up to a ` #` comment, a word that ends
-// with `,` or `;`, or a word that starts another `name:` / `name=`. The spaces next to the
+// (`password: correct horse battery`) takes more words (quoted parts included), up to a ` #`
+// comment or a word that ends with `,` or `;`. The spaces next to the
 // separator are bounded in the look-behind, so a padded line cannot make the scan quadratic.
 const YAML_VALUE_START = String.raw`(?<=^[ \t]{0,64}(?:-[ \t]{1,8})?["']?[\w.-]{1,128}["']?[ \t]{0,16}:[ \t]{0,16})`;
-const MORE_WORDS = String.raw`(?:(?<![,;])[ \t]+(?!#|[A-Za-z_][\w.-]{0,64}[ \t]*[:=])${BARE_VALUE})*`;
+const MORE_WORDS = String.raw`(?:(?<![,;])[ \t]+(?!#)(?:${QUOTED_VALUE}|${BARE_UNIT})+)*`;
 const QUOTED_WORD = String.raw`(?:${QUOTED_VALUE})(?:=${BARE_UNIT}*)?`;
 const BARE_WORD = String.raw`${BARE_VALUE}(?:(?<==)(?:${QUOTED_VALUE}))?`;
 // A bare value that holds a credential name with a compact `==` / `===` / `=>` takes the rest of
