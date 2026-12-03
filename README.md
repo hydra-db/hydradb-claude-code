@@ -10,7 +10,7 @@ The plugin gives Claude Code persistent, cross-session memory powered by [HydraD
 - **Workspace sync** — syncs markdown-first documentation (`*.md`, `*.mdx`, `CLAUDE.md`) into HydraDB
 - **Session capture** — saves conversation content as evolving session memories or isolated turn memories
 - **Graph context** — surfaces entity path chains and chunk-level relations from HydraDB's knowledge graph
-- **Secret redaction** — heuristic filtering strips common secret patterns before any data leaves the workspace
+- **Secret redaction** — removes the secret formats listed in the [redaction contract](docs/security.md#redaction-contract) before any data leaves the workspace
 - **Configurable modes** — fine-grained control over capture, search, and ingestion behavior
 
 ## Prerequisites

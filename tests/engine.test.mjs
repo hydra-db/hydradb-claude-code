@@ -596,6 +596,11 @@ const SECRETS = {
   "equals-prefixed password that starts with the name": ["DB_PASSWORD==", join("DB_PASSWORD-", "live2026")],
   "arrow body that starts with the name": ["token=>", join("token-hunter2", "pass")],
   "quoted password that holds a compact comparison": ['password="', join("abc", "def1 token==xyz"), '"'],
+  "compact comparison with a quoted password after a credential name": ["const has_password = password==\"", join("hunter2", "pass"), '";'],
+  "shell password with a quoted part and an equals tail": ['DB_PASSWORD="token"==', join("S3cr3t", "Value")],
+  "multi-word YAML password": ["password: correct ", join("horse ", "battery")],
+  "multi-word password after a compact comparison": ["DB_PASSWORD=token==abc ", join("hunter2", "pass")],
+  "multi-word YAML password after a compact comparison": ["password: token==abc ", join("hunter2", "pass")],
   "call-shaped YAML password with a comment": ["password: ", join("hunter(", "2pass)"), " # rotate"],
   "YAML password after a reference and an upper-case command word": ["password: $X;ECHO-", join("hunter2", "pass")],
   "YAML password after a boolean and an upper-case command word": ["password: true;ECHO;", join("hunter2", "pass")],
@@ -692,6 +697,8 @@ test("redaction keeps the references and code around a redacted value", async ()
     ["$env:DB_PASSWORD=$pw;ECHO Ready", "$env:DB_PASSWORD=$pw;ECHO Ready"],
     ["if (process.env.API_TOKEN===undefined) return;", "if (process.env.API_TOKEN===undefined) return;"],
     ["const token=getToken(user,DONE);", "const token=getToken(user,DONE);"],
+    ["items.map(token=>token?.id); updateCache();", "items.map(token=>token?.id); updateCache();"],
+    ["const f = () => {return token==null}", "const f = () => {return token==null}"],
     ["if (token == null) return;", "if (token == null) return;"]
   ];
   for (const [text, expected] of cases) {

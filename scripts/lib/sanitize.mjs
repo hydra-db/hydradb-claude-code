@@ -1,3 +1,25 @@
+// Redaction contract. redactSecrets removes these formats before text leaves the machine. Each
+// format has a case in tests/engine.test.mjs: "redaction removes every common secret shape"
+// (SECRETS) proves the removal, "keeps the references and code" proves what stays, and "stays
+// fast" proves linear time.
+// 1. Provider tokens by prefix: Anthropic sk-ant-, OpenAI sk-/sk-proj-/sk-svcacct-/sk-admin-,
+//    GitHub ghp_/gho_/ghu_/ghs_/ghr_/github_pat_, AWS key ids (AKIA, ASIA, ...), Slack xox*- and
+//    hooks.slack.com URLs, Stripe sk_/rk_ live/test and whsec_, Google AIza, npm_, JWTs.
+// 2. PEM private key blocks (-----BEGIN ... PRIVATE KEY-----).
+// 3. Authorization values: Bearer tokens and Basic credentials (any case, any length).
+// 4. The password in a URL (scheme://user:password@host, scheme://:password@host).
+// 5. An AWS-style secret: 32-64 Base64 characters after the word "secret".
+// 6. The value of a credential name: a name that ends in secret, token, password, passwd, pwd,
+//    api_key, access_key, private_key or credential(s), in any letter case and with any prefix,
+//    assigned with =, :, ==, === or => in .env, shell, YAML, JSON or code. Quoted values of any
+//    length, bare values to the next space or statement, next-line values, YAML key lines to the
+//    end of the line, and the rest of the line after a compact ==/===/=>. A value that only points
+//    at a secret ($VAR, ${VAR}, process.env.X, a call in code, a type, a placeholder) stays.
+// 7. Unnamed random runs: 32 or more key characters that mix upper case, lower case and digits
+//    with high entropy.
+// 8. The configured HydraDB API key, wherever it appears.
+// Other formats are out of scope here and tracked in OSS-102.
+
 // Names whose value is a credential when they are assigned in .env files, shell, YAML, JSON or
 // code: AWS_SECRET_ACCESS_KEY=..., "db_password": "...", MY_SERVICE_TOKEN: ... The credential
 // word ends the name, so `tokenizer = ...` and `password_policy: ...` are not matched. The name
@@ -17,7 +39,7 @@ const CREDENTIAL_NAME = `[A-Za-z0-9_.-]{0,64}${anyCase("(?:secret|token|passw(?:
 // A shell expansion `${NAME:-default}` is one unit. A bare word of any length counts; short
 // words that are not secrets (`true`, `no`, `str`) are references below.
 const QUOTED_VALUE = String.raw`"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'`;
-const NEXT_STATEMENT = String.raw`\[REDACTED:|(?:(?<=[;,{(])|(?<=&&)|(?<=\|\|))(?:[A-Za-z_][\w.-]{0,64}[ \t]*[:=]|${anyCase("(?:export|unset|set|then|fi|do|done|echo|cd)")}(?=[ \t]|$))|(?<=[&|])[A-Za-z_][\w.-]{0,64}[ \t]*=[ \t]*["']`;
+const NEXT_STATEMENT = String.raw`\[REDACTED:|(?:(?<=[;,{(])|(?<=&&)|(?<=\|\|))(?:[A-Za-z_][\w.-]{0,64}[ \t]*[:=]|${anyCase("(?:export|unset|set|then|fi|do|done|echo|cd)")}(?=[ \t]|$))|(?<=[&|])[A-Za-z_][\w.-]{0,64}[ \t]*=[ \t]*["']|(?<![\w.-])${CREDENTIAL_NAME}["']?(?:===|==|=>)`;
 const BARE_UNIT = String.raw`(?:\$\{[^}\s"']{0,128}\}|(?!${NEXT_STATEMENT})[^\s"'])`;
 const BARE_VALUE = String.raw`${BARE_UNIT}+`;
 // A line that starts with a YAML key: a quoted key (`"token": ...`) or a bare one- or multi-word
@@ -31,7 +53,11 @@ const YAML_KEY_LINE = String.raw`(?:"[^"\n]*"|'[^'\n]*'|[^\s"'#:][^\n:#"']*)[ \t
 // `name:` or `name=`. A `==`, `===` or `=>` right after a name is not a separator here; the
 // "compact-operator" rule below handles it first.
 const SEPARATOR = String.raw`(?:[ \t]*:|=(?![=>])|[ \t]+=(?![=>]))`;
-const ASSIGNED_VALUE = String.raw`(?:[ \t]*(${QUOTED_VALUE}|${BARE_VALUE})|[ \t]*\r?\n[ \t]*(?!${YAML_KEY_LINE})(${QUOTED_VALUE})|[ \t]*\r?\n[ \t]+(?!${YAML_KEY_LINE})(${BARE_VALUE}))`;
+// A quoted value takes a `=` / `>` tail that touches it (`"token"==rest` is one shell word). A
+// YAML key that starts its line (`password: correct horse battery`) takes its value to the end
+// of the line, before a ` #` comment.
+const YAML_VALUE_START = String.raw`(?<=^[ \t]*(?:-[ \t]+)?["']?[\w.-]{1,128}["']?[ \t]*:[ \t]*)`;
+const ASSIGNED_VALUE = String.raw`(?:[ \t]*((?:${QUOTED_VALUE})(?:[=>][^\s"']*)?|${YAML_VALUE_START}${BARE_VALUE}(?:[ \t]+(?!#)${BARE_VALUE})*|${BARE_VALUE})|[ \t]*\r?\n[ \t]*(?!${YAML_KEY_LINE})(${QUOTED_VALUE})|[ \t]*\r?\n[ \t]+(?!${YAML_KEY_LINE})(${BARE_VALUE}))`;
 
 // Values that only show where a secret is or what it looks like stay readable, quoted or not:
 // ${VAR}, $(cmd), <key>, {{ secret }}, %VAR%, your-api-key, xxxx, ***, ...
@@ -341,7 +367,7 @@ const SECRET_PATTERNS = [
     // same name (`token=>token.id`). One pass, no rescan: the match ends at the line end. It runs
     // after the assignment rules, so a quoted value that holds `token==` is already redacted.
     label: "secret-value",
-    regex: new RegExp(String.raw`(\b(${CREDENTIAL_NAME})["']?(?:===|==(?!=)|=>))(?!(?:undefined|null|true|false)(?:[ \t)\];,&|\r\n]|$)|(?<==>)\2[.[])[^\n]+`, "g"),
+    regex: new RegExp(String.raw`(\b(${CREDENTIAL_NAME})["']?(?:===|==(?!=)|=>))(?!(?:undefined|null|true|false)(?:[ \t)\]};,&|\r\n]|$)|(?<==>)\2(?:\??\.|\[))[^\n]+`, "g"),
     keep: 1
   }
 ];
