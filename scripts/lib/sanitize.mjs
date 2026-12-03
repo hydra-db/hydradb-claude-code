@@ -26,10 +26,10 @@ const YAML_KEY_LINE = String.raw`(?:"[^"\n]*"|'[^'\n]*'|[^\s"'#:][^\n:#"']*)[ \t
 // (JSON, code), or an indented bare value on the next line (YAML). A bare value on the next,
 // unindented line belongs to another setting (`DB_PASSWORD=` then `DB_HOST=...`), and an indented
 // line that starts with a YAML key (`password:` then `  algorithm: bcrypt`) is a nested setting.
-// `name:` or `name=`. `==`, `===` and `=>` are a comparison or an arrow (`token===undefined`,
-// `token=>token.id`), except right after a name that starts its line (a dotenv or shell
-// assignment, `export` allowed): there `DB_PASSWORD==x` assigns `=x`.
-const SEPARATOR = String.raw`(?:[ \t]*:|=(?![=>])|[ \t]+=(?![=>])|(?<=^[ \t]*(?:export[ \t]+)?[A-Za-z0-9_.-]+["']?)=)`;
+// `name:` or `name=`. A spaced `==`, `===` or `=>` is a comparison or an arrow. An unspaced one
+// is decided per match (`isCodeOperator`): `token===undefined` and `token=>token.id` are code,
+// while `DB_PASSWORD==x` assigns `=x`.
+const SEPARATOR = String.raw`(?:[ \t]*:|=|[ \t]+=(?![=>]))`;
 const ASSIGNED_VALUE = String.raw`(?:[ \t]*(${QUOTED_VALUE}|${BARE_VALUE})|[ \t]*\r?\n[ \t]*(?!${YAML_KEY_LINE})(${QUOTED_VALUE})|[ \t]*\r?\n[ \t]+(?!${YAML_KEY_LINE})(${BARE_VALUE}))`;
 
 // Values that only show where a secret is or what it looks like stay readable, quoted or not:
@@ -49,7 +49,8 @@ const PLACEHOLDER_VALUE = new RegExp(
 // shell, and a JSON string is always literal; a double-quoted `${NAME}` is kept as a reference,
 // but not `${1}` or `${!NAME}`, which are as likely to be a literal there.
 const QUOTED_PLACEHOLDER = new RegExp(String.raw`^(?:$|\[REDACTED|<[^>]*>$|\{\{[^}]*\}\}$|%[A-Za-z_]\w*%$|your[-_ ]|x{4}|\*{3}|\.{3})`, "i");
-const DOUBLE_QUOTED_REFERENCE = new RegExp(String.raw`^${NAMED_EXPANSION}$`);
+// A shell runs a command substitution inside double quotes: `"$(cat /run/secrets/db)"`.
+const DOUBLE_QUOTED_REFERENCE = new RegExp(String.raw`^(?:${NAMED_EXPANSION}|\$\([A-Za-z_][\w ./:-]*\))$`);
 // Unquoted code that reads a secret from somewhere else stays too, when it is the whole value:
 // $VAR, process.env.X, process.env['X'], os.environ[...], getenv(...), one function call
 // `name(args)`, `await` / `new`, a type (`accessToken: string`, `password: str`), or a boolean.
@@ -182,12 +183,12 @@ const LEADING_LOOKUP = new RegExp(
     ")$"
 );
 // What may follow such a lookup, up to the end of the value: closing brackets and separators,
-// then nothing, a statement keyword (optionally with `;`), the name and opening bracket of the
-// next call, or a whole call with plain arguments (`process.env.T});connect({`,
-// `process.env.T;return;`, `...};if`, `...};start(cfg);`). Anything more could be the rest of a
-// literal, so the whole value is redacted then.
+// then nothing, a statement keyword (optionally with `;`), or the name and opening bracket of the
+// next call (`process.env.T});connect({`, `process.env.T;return;`, `...};if`). Anything more,
+// a whole call with arguments included, could be the rest of a literal (`$X;f(<literal>)`), so
+// the whole value is redacted then.
 const CODE_AFTER_LOOKUP =
-  /^[)}\];,]+(?:(?:return|break|continue|throw|yield|await|const|let|var|else|if);?|[A-Za-z_$][\w$.]*[({[]+|[({[]+|[A-Za-z_$][\w$.]*\([\w$.,]*\)[;,)]*)?$/;
+  /^[)}\];,]+(?:(?:return|break|continue|throw|yield|await|const|let|var|else|if);?|[A-Za-z_$][\w$.]*[({[]+|[({[]+)?$/;
 
 /**
  * The longest start of `value` that is a lookup followed by code, or null. Only the first 200
@@ -218,11 +219,37 @@ function replaceAssigned(value, marker, outside = NO_BRACKETS, annotation = fals
   return `${quote}${marker}${quote}${quote ? "" : codeTail(value, outside)}`;
 }
 
+/** A comparison or arrow stays; what the match took after it is scanned again on its own. */
+function codeOperator(match, lead) {
+  return lead + redactSecrets(match.slice(lead.length));
+}
+
 /** Whether the text before a value ends with `:` (an annotation or a key), not `=`. */
 function isAnnotation(lead, offset, text) {
   if (/:\s*$/.test(lead)) return true;
-  // `type Token = string;` defines a TypeScript type alias.
-  return typeof text === "string" && /(?:^|[^\w$])type[ \t]+$/.test(text.slice(Math.max(0, offset - 16), offset));
+  // `type Token = string;` (at the start of its line, `export` allowed, spaces around `=`)
+  // defines a TypeScript type alias. `export type DB_PASSWORD=string` in a shell is a value.
+  return /[ \t]=[ \t]*$/.test(lead) && /^[ \t]*(?:export[ \t]+)?type[ \t]+$/.test(lineText(offset, text));
+}
+
+/** The text before `offset` on its line (at most 200 characters). */
+function lineText(offset, text) {
+  if (typeof text !== "string") return "";
+  const start = Math.max(text.lastIndexOf("\n", offset - 1) + 1, offset - 200);
+  return text.slice(start, offset);
+}
+
+/**
+ * Whether an unspaced `==`, `===` or `=>` after a name is code (a comparison or an arrow), not an
+ * assignment of a value that starts with `=` or `>`. A name with lower-case letters that does not
+ * start its line is code (`if (token===undefined)`, `token=>token.id`); an UPPER_CASE name
+ * (`export A=1 DB_PASSWORD==x`) or a name at the start of its line (`db_password==x`) assigns.
+ */
+function isCodeOperator(lead, value, offset, text) {
+  if (!/^[=>]/.test(value) || !/[^ \t]=$/.test(lead)) return false;
+  const name = lead.slice(0, -1).replace(/["']$/, "");
+  if (!/[a-z]/.test(name)) return false;
+  return !/^[ \t]*(?:export[ \t]+)?$/.test(lineText(offset, text));
 }
 
 /** The assigned value from the ASSIGNED_VALUE groups, with the text between the separator and it. */
@@ -285,6 +312,7 @@ const SECRET_PATTERNS = [
     regex: new RegExp(String.raw`\b(?:api[_-]?key|secret|password|token)\b${SEPARATOR}${ASSIGNED_VALUE}`, "gim"),
     replace: (match, ...groups) => {
       const { value, lead } = assigned(match, groups.slice(0, 3));
+      if (isCodeOperator(lead, value, groups[3], groups[4])) return codeOperator(match, lead);
       const outside = /^["']/.test(value) ? NO_BRACKETS : bracketsBefore(groups[3], groups[4]);
       if (isReference(value, outside, isAnnotation(lead, groups[3], groups[4]))) return match;
       const head = /^["']/.test(value) ? null : referencePrefix(value);
@@ -298,6 +326,7 @@ const SECRET_PATTERNS = [
     regex: new RegExp(String.raw`\b${CREDENTIAL_NAME}["']?${SEPARATOR}${ASSIGNED_VALUE}`, "gim"),
     replace: (match, ...groups) => {
       const { value, lead } = assigned(match, groups.slice(0, 3));
+      if (isCodeOperator(lead, value, groups[3], groups[4])) return codeOperator(match, lead);
       const outside = /^["']/.test(value) ? NO_BRACKETS : bracketsBefore(groups[3], groups[4]);
       return `${lead}${replaceAssigned(value, "[REDACTED:secret-value]", outside, isAnnotation(lead, groups[3], groups[4]))}`;
     }

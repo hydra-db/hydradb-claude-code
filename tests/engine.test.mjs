@@ -571,6 +571,9 @@ const SECRETS = {
   "JSON password that looks like an expansion": ['{"db_password": "', join("${1", "23}"), '"}'],
   "fallback with an unbraced multi-digit argument": ["DB_PASSWORD=${DB_PASSWORD:-", join("$12", "345"), "}"],
   "quoted password after a compact comparison": ['if(token==null&&password="', join("hunter2", "pass"), '")'],
+  "equals-prefixed password after another binding": ["export APP_ENV=prod DB_PASSWORD==", join("hunter2", "pass")],
+  "call-shaped password after a reference": ["DB_PASSWORD=$X;f(", join("hunter2", "pass)")],
+  "type-named password after shell type": ["export type DB_PASSWORD=", join("str", "ing")],
   "key inside a path": ["/abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz/", join("Q2xhdWRlQ29kZQx7", "Pz9Rk2Lm5Nv8Tb3Yw6")]
 };
 
@@ -656,7 +659,7 @@ test("redaction keeps the references and code around a redacted value", async ()
     ['API_TOKEN="${API_TOKEN_FILE}"; DB_PASSWORD=${!PASSWORD_ENV}; TOKEN=${API_TOKEN:-$1}', 'API_TOKEN="${API_TOKEN_FILE}"; DB_PASSWORD=${!PASSWORD_ENV}; TOKEN=${API_TOKEN:-$1}'],
     ["if (token===undefined) return; items.map(token=>token.id);", "if (token===undefined) return; items.map(token=>token.id);"],
     ["type Token = string;", "type Token = string;"],
-    ["const cfg={token:process.env.T};start(cfg);", "const cfg={token:process.env.T};start(cfg);"],
+    ['DB_PASSWORD="$(cat /run/secrets/db_password)"', 'DB_PASSWORD="$(cat /run/secrets/db_password)"'],
     ["if (token == null) return;", "if (token == null) return;"]
   ];
   for (const [text, expected] of cases) {
