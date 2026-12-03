@@ -8,13 +8,14 @@ const CREDENTIAL_NAME =
 // An assigned value: a whole quoted string of any length (spaces and punctuation included), or a
 // bare word up to the next space or quote. A bare word keeps all its punctuation, but it ends
 // where the next assignment (`name=`, `name:`) or shell command starts right after a statement
-// separator (`;`, `,`, `{`, `(`, `&&`, `||`), or at an earlier redaction marker, so
+// separator (`;`, `,`, `{`, `(`, `&&`, `||`, or a single `&` / `|` before `name="..."`), or at
+// an earlier redaction marker, so
 // `token=$X;password="..."` and `{token:process.env.T});f({password:"..."})` leave the next
 // credential to its own match, while `ab!cd=efgh`, `abcd/efgh=` and `ab&cd=efgh` stay one value.
 // A shell expansion `${NAME:-default}` is one unit. A bare word of any length counts; short
 // words that are not secrets (`true`, `no`, `str`) are references below.
 const QUOTED_VALUE = String.raw`"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'`;
-const NEXT_STATEMENT = String.raw`\[REDACTED:|(?:(?<=[;,{(])|(?<=&&)|(?<=\|\|))(?:[A-Za-z_][\w.-]{0,64}[ \t]*[:=]|(?:export|unset|set|then|fi|do|done|echo|cd)\b)`;
+const NEXT_STATEMENT = String.raw`\[REDACTED:|(?:(?<=[;,{(])|(?<=&&)|(?<=\|\|))(?:[A-Za-z_][\w.-]{0,64}[ \t]*[:=]|(?:export|unset|set|then|fi|do|done|echo|cd)\b)|(?<=[&|])[A-Za-z_][\w.-]{0,64}[ \t]*=[ \t]*["']`;
 const BARE_UNIT = String.raw`(?:\$\{[^}\s"']{0,128}\}|(?!${NEXT_STATEMENT})[^\s"'])`;
 const BARE_VALUE = String.raw`${BARE_UNIT}+`;
 // A line that starts with a YAML key: a quoted key (`"token": ...`) or a bare one- or multi-word
@@ -29,7 +30,10 @@ const ASSIGNED_VALUE = String.raw`(?:[ \t]*(${QUOTED_VALUE}|${BARE_VALUE})|[ \t]
 
 // Values that only show where a secret is or what it looks like stay readable, quoted or not:
 // ${VAR}, $(cmd), <key>, {{ secret }}, %VAR%, your-api-key, xxxx, ***, ...
-const PLACEHOLDER_VALUE = /^(?:$|\[REDACTED|\$\{[^}]*\}$|\$\([^)]*\)$|<[^>]*>$|\{\{[^}]*\}\}$|%[A-Za-z_]\w*%$|your[-_ ]|x{4}|\*{3}|\.{3})/i;
+// A shell expansion counts only with no default or a default that is itself a variable
+// (`${TOKEN}`, `${TOKEN:-}`, `${TOKEN:-$FALLBACK}`); `${TOKEN:-hunter2}` holds a literal.
+const PLACEHOLDER_VALUE =
+  /^(?:$|\[REDACTED|\$\{[A-Za-z_]\w*(?::?[-=?+](?:\$\{?[A-Za-z_]\w*\}?)?)?\}$|\$\([^)]*\)$|<[^>]*>$|\{\{[^}]*\}\}$|%[A-Za-z_]\w*%$|your[-_ ]|x{4}|\*{3}|\.{3})/i;
 // Unquoted code that reads a secret from somewhere else stays too, when it is the whole value:
 // $VAR, process.env.X, process.env['X'], os.environ[...], getenv(...), one function call
 // `name(args)`, `await` / `new`, a type (`accessToken: string`, `password: str`), or a boolean.
@@ -37,6 +41,8 @@ const PLACEHOLDER_VALUE = /^(?:$|\[REDACTED|\$\{[^}]*\}$|\$\([^)]*\)$|<[^>]*>$|\
 // which ends the bare value). Anything else, nested or chained calls included, is redacted: a
 // literal can look like code, and a leaked literal is worse than a redacted expression. A quoted
 // value is a literal, so these never apply to it.
+// Type names in annotations (`password: str`, `accessToken: string`, `token: Optional[str]`).
+const TYPE_NAME = String.raw`string|number|boolean|any|unknown|never|str|int|float|bool|bytes|Optional\[\w+\]`;
 const CODE_REFERENCE = new RegExp(
   "^(?:" +
     [
@@ -46,7 +52,10 @@ const CODE_REFERENCE = new RegExp(
       String.raw`(?:os\.getenv|getenv|System\.getenv)\((?:[^()]*\))?`,
       String.raw`[A-Za-z_$][\w$.]*\((?:[^()]*\))?`,
       "await|new|yield|typeof",
-      String.raw`string|number|boolean|any|unknown|undefined|null|never|str|int|float|bool|bytes|None|Optional\[\w+\]|true|false|yes|no|on|off|nil`
+      TYPE_NAME,
+      "true|false|yes|no|on|off|nil|undefined|null|None",
+      // A lone opening bracket starts an object or list (`"credentials": {`).
+      String.raw`[{[(]`
     ].join("|") +
     ")$"
 );
@@ -54,19 +63,23 @@ const CODE_REFERENCE = new RegExp(
 // check is case-sensitive: `correct_horse_battery_staple` is a password.
 const UPPER_CASE_NAME = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/;
 
-function isReference(value, before = "") {
+function isReference(value, outside = NO_BRACKETS) {
   const quoted = /^["']/.test(value);
-  const inner = (quoted ? value.slice(1, -1) : value.slice(0, value.length - codeTail(value, before).length)).trim();
+  const inner = (quoted ? value.slice(1, -1) : value.slice(0, value.length - codeTail(value, outside).length)).trim();
   if (PLACEHOLDER_VALUE.test(inner)) return true;
   // A quoted word of 1 to 3 lowercase letters is a code literal (`const token = "if"`).
   if (quoted) return /^[a-z]{1,3}$/.test(inner);
   // Code around the value never takes all of it: a value that is only punctuation is a literal.
   if (inner === "") return false;
+  // A type name before closing brackets is an annotation even when the bracket opened on an
+  // earlier line (a wrapped signature: `password: str):`).
+  if (new RegExp(`^(?:${TYPE_NAME})[)\\]},;:]*$`).test(value)) return true;
   return CODE_REFERENCE.test(inner) || UPPER_CASE_NAME.test(inner);
 }
 
 const OPENER = { ")": "(", "]": "[", "}": "{" };
 const BRACKETS = "()[]{}";
+const NO_BRACKETS = Object.freeze(bracketCounts(""));
 
 function bracketCounts(text) {
   const counts = Object.fromEntries([...BRACKETS].map((ch) => [ch, 0]));
@@ -77,37 +90,54 @@ function bracketCounts(text) {
 /**
  * The end of a bare value that belongs to the code around it: closing brackets the value never
  * opened and that the text before the assignment on its line did open, with the separators after
- * them (`str):` in `def f(password: str):`, `string};` in `type A = {token:string};`), or one
- * trailing separator (`$PW,` in `f(password=$PW,x=3)`, `$T&&` in `token=$T&&password=...`).
- * Linear in the length of the value.
- * @param before the text before the assignment on the same line
+ * them (`str):` in `def f(password: str):`, `string};` in `type A = {token:string};`), or else one
+ * trailing separator (`$PW,`, `${T};`, `Optional[str],`, `$(cmd)&&`). Linear in the value.
+ * @param outside bracket counts of the text before the assignment on its line
  */
-function codeTail(value, before = "") {
-  const candidate = /(?:[)\]}][)\]},;:&|]*|[,;]|&&|\|\|)$/.exec(value)?.[0] ?? "";
-  if (!candidate || candidate.length === value.length) return "";
-  if (!/^[)\]}]/.test(candidate) && !/[)\]}]/.test(candidate)) {
-    return /^(?:[,;]|&&|\|\|)$/.test(candidate) ? candidate : "";
-  }
-  const outside = bracketCounts(before);
-  const head = bracketCounts(value.slice(0, value.length - candidate.length));
-  const tail = bracketCounts(candidate);
-  // Walk the tail from its start: one character moves from the tail to the head at each step.
-  for (let start = 0; start < candidate.length; start++) {
-    if (start > 0) {
-      const moved = candidate[start - 1];
-      if (moved in head) {
-        head[moved]++;
-        tail[moved]--;
+function codeTail(value, outside = NO_BRACKETS) {
+  const separator = /[^,;&|](?:[,;]|&&|\|\|)$/.exec(value) ? /(?:[,;]|&&|\|\|)$/.exec(value)[0] : "";
+  const candidate = /[)\]}][)\]},;:&|]*$/.exec(value)?.[0] ?? "";
+  if (candidate && candidate.length < value.length) {
+    const head = bracketCounts(value.slice(0, value.length - candidate.length));
+    const tail = bracketCounts(candidate);
+    // Walk the tail from its start: one character moves from the tail to the head at each step.
+    for (let start = 0; start < candidate.length; start++) {
+      if (start > 0) {
+        const moved = candidate[start - 1];
+        if (moved in head) {
+          head[moved]++;
+          tail[moved]--;
+        }
       }
+      if (!")]}".includes(candidate[start])) continue;
+      const ok = Object.entries(OPENER).every(
+        // Every closer in the tail closes nothing inside the value, and something before it.
+        ([closer, opener]) => !tail[closer] || (head[opener] <= head[closer] && tail[closer] <= outside[opener] - outside[closer])
+      );
+      if (ok) return candidate.slice(start);
     }
-    if (!")]}".includes(candidate[start])) continue;
-    const ok = Object.entries(OPENER).every(
-      // Every closer in the tail closes nothing inside the value, and something before it.
-      ([closer, opener]) => !tail[closer] || (head[opener] <= head[closer] && tail[closer] <= outside[opener] - outside[closer])
-    );
-    if (ok) return candidate.slice(start);
   }
-  return "";
+  return separator;
+}
+
+// Bracket counts of the text before each match on its line, kept while a pattern walks one text
+// from start to end, so many assignments on one long line cost one pass over it, not one each.
+let lineScan = { text: null, offset: 0, counts: bracketCounts("") };
+
+function bracketsBefore(offset, text) {
+  if (typeof text !== "string") return NO_BRACKETS;
+  if (lineScan.text !== text || offset < lineScan.offset) {
+    const lineStart = text.lastIndexOf("\n", offset - 1) + 1;
+    lineScan = { text, offset: lineStart, counts: bracketCounts("") };
+  }
+  const counts = lineScan.counts;
+  for (let i = lineScan.offset; i < offset; i++) {
+    const ch = text[i];
+    if (ch === "\n") for (const key of BRACKETS) counts[key] = 0;
+    else if (ch in counts) counts[ch]++;
+  }
+  lineScan.offset = offset;
+  return { ...counts };
 }
 
 // A lookup that can start a value followed by more code: $VAR, process.env.X, os.environ[...],
@@ -125,10 +155,10 @@ const LEADING_LOOKUP = new RegExp(
     ")$"
 );
 // What may follow such a lookup: closing brackets and separators, then nothing or the start of
-// more code (a statement keyword, a call, a member, an opening bracket), as in
-// `process.env.T});connect({` or `process.env.T;return`.
+// more code (a statement keyword that ends the value or a `;` after it, a call, a member, an
+// opening bracket), as in `process.env.T});connect({`, `process.env.T;return;` or `...};if`.
 const CODE_AFTER_LOOKUP =
-  /^[)}\];,]+(?:$|(?:return|break|continue|throw|yield|await|const|let|var|else)$|[A-Za-z_$][\w$.]*[({.[]|[({[])/;
+  /^[)}\];,]+(?:$|(?:return|break|continue|throw|yield|await|const|let|var|else|if)(?:;|$)|[A-Za-z_$][\w$.]*[({.[]|[({[])/;
 
 /**
  * The longest start of `value` that is a lookup followed by code, or null. Only the first 200
@@ -147,8 +177,8 @@ function referencePrefix(value) {
  * Replace an assigned value: keep a reference, keep a reference at the start and redact what
  * follows it on its own, or replace the whole value with the marker.
  */
-function replaceAssigned(value, marker, before = "") {
-  if (isReference(value, before)) return value;
+function replaceAssigned(value, marker, outside = NO_BRACKETS) {
+  if (isReference(value, outside)) return value;
   const quote = /^["']/.test(value) ? value[0] : "";
   if (!quote) {
     const head = referencePrefix(value);
@@ -156,12 +186,7 @@ function replaceAssigned(value, marker, before = "") {
   }
   // Closing parentheses at the end that the value never opened belong to the code around it
   // (`connect(password=x)`); they stay after the marker.
-  return `${quote}${marker}${quote}${quote ? "" : codeTail(value, before)}`;
-}
-
-/** The text before `offset` on its line in `text` (what may open a bracket a value closes). */
-function lineBefore(offset, text) {
-  return typeof text === "string" ? text.slice(text.lastIndexOf("\n", offset - 1) + 1, offset) : "";
+  return `${quote}${marker}${quote}${quote ? "" : codeTail(value, outside)}`;
 }
 
 /** The assigned value from the ASSIGNED_VALUE groups, with the text between the separator and it. */
@@ -221,23 +246,24 @@ const SECRET_PATTERNS = [
   },
   {
     label: "generic-secret",
-    regex: new RegExp(String.raw`\b(?:api[_-]?key|secret|password|token)\b[ \t]*[:=]${ASSIGNED_VALUE}`, "gi"),
+    regex: new RegExp(String.raw`\b(?:api[_-]?key|secret|password|token)\b[ \t]*(?::|=(?![=>]))${ASSIGNED_VALUE}`, "gi"),
     replace: (match, ...groups) => {
       const { value, lead } = assigned(match, groups.slice(0, 3));
-      const before = lineBefore(groups[3], groups[4]);
-      if (isReference(value, before)) return match;
+      const outside = /^["']/.test(value) ? NO_BRACKETS : bracketsBefore(groups[3], groups[4]);
+      if (isReference(value, outside)) return match;
       const head = /^["']/.test(value) ? null : referencePrefix(value);
       if (head) return `${lead}${head}${redactSecrets(value.slice(head.length))}`;
       // A redacted value takes its name with it, as this rule always did.
-      return `[REDACTED:generic-secret]${/^["']/.test(value) ? "" : codeTail(value, before)}`;
+      return `[REDACTED:generic-secret]${/^["']/.test(value) ? "" : codeTail(value, outside)}`;
     }
   },
   {
     label: "secret-value",
-    regex: new RegExp(String.raw`\b${CREDENTIAL_NAME}["']?[ \t]*[:=]${ASSIGNED_VALUE}`, "gi"),
+    regex: new RegExp(String.raw`\b${CREDENTIAL_NAME}["']?[ \t]*(?::|=(?![=>]))${ASSIGNED_VALUE}`, "gi"),
     replace: (match, ...groups) => {
       const { value, lead } = assigned(match, groups.slice(0, 3));
-      return `${lead}${replaceAssigned(value, "[REDACTED:secret-value]", lineBefore(groups[3], groups[4]))}`;
+      const outside = /^["']/.test(value) ? NO_BRACKETS : bracketsBefore(groups[3], groups[4]);
+      return `${lead}${replaceAssigned(value, "[REDACTED:secret-value]", outside)}`;
     }
   }
 ];

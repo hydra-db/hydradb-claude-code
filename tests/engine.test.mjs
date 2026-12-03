@@ -559,6 +559,9 @@ const SECRETS = {
   "password with a single pipe": ["DB_PASSWORD=", join("prefix|role=", "reader")],
   "password after a reference and a keyword-like word": ["password: $X;", join("return-hun", "ter2pass")],
   "short password after &&": ["token=$SESSION_TOKEN&&password=", join("1", "23")],
+  "literal shell fallback": ["DB_PASSWORD=${DB_PASSWORD:-", join("hunter2", "pass"), "}"],
+  "quoted password after a single pipe": ['password=x|token="', join("hunter2", "pass"), '"'],
+  "quoted password after a single ampersand": ['token=$T&password="', join("hunter2", "pass"), '"'],
   "key inside a path": ["/abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz/", join("Q2xhdWRlQ29kZQx7", "Pz9Rk2Lm5Nv8Tb3Yw6")]
 };
 
@@ -632,7 +635,15 @@ test("redaction keeps the references and code around a redacted value", async ()
     ["type Auth = {token:string};", "type Auth = {token:string};"],
     ["TOKEN=${TOKEN:-}", "TOKEN=${TOKEN:-}"],
     ["export API_TOKEN=${API_TOKEN:-$FALLBACK_TOKEN}", "export API_TOKEN=${API_TOKEN:-$FALLBACK_TOKEN}"],
-    ["def f(password: str) -> bool:", "def f(password: str) -> bool:"]
+    ["def f(password: str) -> bool:", "def f(password: str) -> bool:"],
+    ["if (token === undefined) return;", "if (token === undefined) return;"],
+    ['"credentials": {\n  "user": "app"\n}', '"credentials": {\n  "user": "app"\n}'],
+    ["TOKEN=${TOKEN};echo ok", "TOKEN=${TOKEN};echo ok"],
+    ["def connect(\n    password: str):", "def connect(\n    password: str):"],
+    ["def f(password: Optional[str], retries: int):", "def f(password: Optional[str], retries: int):"],
+    ["TOKEN=$(get_token)&& run", "TOKEN=$(get_token)&& run"],
+    ["const t={token:process.env.T};if (t) use(t)", "const t={token:process.env.T};if (t) use(t)"],
+    ["const t={token:process.env.T};return;", "const t={token:process.env.T};return;"]
   ];
   for (const [text, expected] of cases) {
     assert.equal(redactSecrets(text), expected);
@@ -645,6 +656,8 @@ test("redaction stays fast on long runs of name characters", async () => {
   redactSecrets(`${"a-".repeat(100000)}\n${"x.".repeat(100000)}`);
   redactSecrets(`password=${"(".repeat(50000)}x${")".repeat(50000)}`);
   redactSecrets(`token=${"${".repeat(50000)}`);
+  redactSecrets("f(password=hunter2pass); ".repeat(20000));
+  redactSecrets(`{${'"token": null, '.repeat(20000)}}`);
   assert.ok(Date.now() - started < 2000, `redaction took ${Date.now() - started} ms`);
 });
 
