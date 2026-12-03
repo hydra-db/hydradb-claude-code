@@ -567,6 +567,10 @@ const SECRETS = {
   "password that looks like a type": ["DB_PASSWORD=", join("str", "ing")],
   "password after a reference and a keyword": ["password: $X;return;", join("hunter2", "pass")],
   "password after a reference and a call-like word": ["password: $X;a(", join("hunter2", "pass")],
+  "single-quoted shell-like password": ["DB_PASSWORD='", join("${!NA", "ME}"), "'"],
+  "JSON password that looks like an expansion": ['{"db_password": "', join("${1", "23}"), '"}'],
+  "fallback with an unbraced multi-digit argument": ["DB_PASSWORD=${DB_PASSWORD:-", join("$12", "345"), "}"],
+  "quoted password after a compact comparison": ['if(token==null&&password="', join("hunter2", "pass"), '")'],
   "key inside a path": ["/abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz/", join("Q2xhdWRlQ29kZQx7", "Pz9Rk2Lm5Nv8Tb3Yw6")]
 };
 
@@ -649,7 +653,10 @@ test("redaction keeps the references and code around a redacted value", async ()
     ["TOKEN=$(get_token)&& run", "TOKEN=$(get_token)&& run"],
     ["const t={token:process.env.T};if (t) use(t)", "const t={token:process.env.T};if (t) use(t)"],
     ["const t={token:process.env.T};return;", "const t={token:process.env.T};return;"],
-    ['API_TOKEN="${1}"; DB_PASSWORD=${!PASSWORD_ENV}; TOKEN=${API_TOKEN:-$1}', 'API_TOKEN="${1}"; DB_PASSWORD=${!PASSWORD_ENV}; TOKEN=${API_TOKEN:-$1}'],
+    ['API_TOKEN="${API_TOKEN_FILE}"; DB_PASSWORD=${!PASSWORD_ENV}; TOKEN=${API_TOKEN:-$1}', 'API_TOKEN="${API_TOKEN_FILE}"; DB_PASSWORD=${!PASSWORD_ENV}; TOKEN=${API_TOKEN:-$1}'],
+    ["if (token===undefined) return; items.map(token=>token.id);", "if (token===undefined) return; items.map(token=>token.id);"],
+    ["type Token = string;", "type Token = string;"],
+    ["const cfg={token:process.env.T};start(cfg);", "const cfg={token:process.env.T};start(cfg);"],
     ["if (token == null) return;", "if (token == null) return;"]
   ];
   for (const [text, expected] of cases) {

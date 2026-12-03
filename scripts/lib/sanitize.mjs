@@ -26,9 +26,10 @@ const YAML_KEY_LINE = String.raw`(?:"[^"\n]*"|'[^'\n]*'|[^\s"'#:][^\n:#"']*)[ \t
 // (JSON, code), or an indented bare value on the next line (YAML). A bare value on the next,
 // unindented line belongs to another setting (`DB_PASSWORD=` then `DB_HOST=...`), and an indented
 // line that starts with a YAML key (`password:` then `  algorithm: bcrypt`) is a nested setting.
-// `name:` or `name=`. An `=` right after the name always assigns (`DB_PASSWORD==x` assigns
-// `=x`); a spaced `==`, `===` or `=>` is a comparison or an arrow (`if (token === undefined)`).
-const SEPARATOR = String.raw`(?:[ \t]*:|=|[ \t]+=(?![=>]))`;
+// `name:` or `name=`. `==`, `===` and `=>` are a comparison or an arrow (`token===undefined`,
+// `token=>token.id`), except right after a name that starts its line (a dotenv or shell
+// assignment, `export` allowed): there `DB_PASSWORD==x` assigns `=x`.
+const SEPARATOR = String.raw`(?:[ \t]*:|=(?![=>])|[ \t]+=(?![=>])|(?<=^[ \t]*(?:export[ \t]+)?[A-Za-z0-9_.-]+["']?)=)`;
 const ASSIGNED_VALUE = String.raw`(?:[ \t]*(${QUOTED_VALUE}|${BARE_VALUE})|[ \t]*\r?\n[ \t]*(?!${YAML_KEY_LINE})(${QUOTED_VALUE})|[ \t]*\r?\n[ \t]+(?!${YAML_KEY_LINE})(${BARE_VALUE}))`;
 
 // Values that only show where a secret is or what it looks like stay readable, quoted or not:
@@ -36,8 +37,19 @@ const ASSIGNED_VALUE = String.raw`(?:[ \t]*(${QUOTED_VALUE}|${BARE_VALUE})|[ \t]
 // A shell expansion counts only with no default or a default that is itself a variable or an
 // argument (`${TOKEN}`, `${1}`, `${!NAME}`, `${TOKEN:-}`, `${TOKEN:-$FALLBACK}`, `${TOKEN:-$1}`);
 // `${TOKEN:-hunter2}` holds a literal.
-const PLACEHOLDER_VALUE =
-  /^(?:$|\[REDACTED|\$\{!?(?:[A-Za-z_]\w*|\d+)(?::?[-=?+](?:\$\{?(?:[A-Za-z_]\w*|\d+)\}?)?)?\}$|\$\([^)]*\)$|<[^>]*>$|\{\{[^}]*\}\}$|%[A-Za-z_]\w*%$|your[-_ ]|x{4}|\*{3}|\.{3})/i;
+// A shell default may be a variable, a braced argument or one unbraced digit (`$1`; bash reads
+// `$123` as `$1` followed by the literal `23`).
+const SHELL_EXPANSION = String.raw`\$\{!?(?:[A-Za-z_]\w*|\d+)(?::?[-=?+](?:\$(?:[A-Za-z_]\w*|\{(?:[A-Za-z_]\w*|\d+)\}|\d))?)?\}`;
+const NAMED_EXPANSION = String.raw`\$\{[A-Za-z_]\w*(?::?[-=?+](?:\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\}))?)?\}`;
+const PLACEHOLDER_VALUE = new RegExp(
+  String.raw`^(?:$|\[REDACTED|${SHELL_EXPANSION}$|\$\([^)]*\)$|<[^>]*>$|\{\{[^}]*\}\}$|%[A-Za-z_]\w*%$|your[-_ ]|x{4}|\*{3}|\.{3})`,
+  "i"
+);
+// Inside quotes only plain placeholders count. A single-quoted `${...}` is literal text in a
+// shell, and a JSON string is always literal; a double-quoted `${NAME}` is kept as a reference,
+// but not `${1}` or `${!NAME}`, which are as likely to be a literal there.
+const QUOTED_PLACEHOLDER = new RegExp(String.raw`^(?:$|\[REDACTED|<[^>]*>$|\{\{[^}]*\}\}$|%[A-Za-z_]\w*%$|your[-_ ]|x{4}|\*{3}|\.{3})`, "i");
+const DOUBLE_QUOTED_REFERENCE = new RegExp(String.raw`^${NAMED_EXPANSION}$`);
 // Unquoted code that reads a secret from somewhere else stays too, when it is the whole value:
 // $VAR, process.env.X, process.env['X'], os.environ[...], getenv(...), one function call
 // `name(args)`, `await` / `new`, a type (`accessToken: string`, `password: str`), or a boolean.
@@ -74,9 +86,13 @@ const UPPER_CASE_NAME = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/;
 function isReference(value, outside = NO_BRACKETS, annotation = false) {
   const quoted = /^["']/.test(value);
   const inner = (quoted ? value.slice(1, -1) : value.slice(0, value.length - codeTail(value, outside).length)).trim();
+  if (quoted) {
+    if (QUOTED_PLACEHOLDER.test(inner)) return true;
+    if (value[0] === '"' && DOUBLE_QUOTED_REFERENCE.test(inner)) return true;
+    // A quoted word of 1 to 3 lowercase letters is a code literal (`const token = "if"`).
+    return /^[a-z]{1,3}$/.test(inner);
+  }
   if (PLACEHOLDER_VALUE.test(inner)) return true;
-  // A quoted word of 1 to 3 lowercase letters is a code literal (`const token = "if"`).
-  if (quoted) return /^[a-z]{1,3}$/.test(inner);
   // Code around the value never takes all of it: a value that is only punctuation is a literal.
   if (inner === "") return false;
   if (annotation) {
@@ -166,11 +182,12 @@ const LEADING_LOOKUP = new RegExp(
     ")$"
 );
 // What may follow such a lookup, up to the end of the value: closing brackets and separators,
-// then nothing, a statement keyword (optionally with `;`), or the name and opening bracket of the
-// next call (`process.env.T});connect({`, `process.env.T;return;`, `...};if`). Anything more
-// could be the rest of a literal, so the whole value is redacted then.
+// then nothing, a statement keyword (optionally with `;`), the name and opening bracket of the
+// next call, or a whole call with plain arguments (`process.env.T});connect({`,
+// `process.env.T;return;`, `...};if`, `...};start(cfg);`). Anything more could be the rest of a
+// literal, so the whole value is redacted then.
 const CODE_AFTER_LOOKUP =
-  /^[)}\];,]+(?:(?:return|break|continue|throw|yield|await|const|let|var|else|if);?|[A-Za-z_$][\w$.]*[({[]+|[({[]+)?$/;
+  /^[)}\];,]+(?:(?:return|break|continue|throw|yield|await|const|let|var|else|if);?|[A-Za-z_$][\w$.]*[({[]+|[({[]+|[A-Za-z_$][\w$.]*\([\w$.,]*\)[;,)]*)?$/;
 
 /**
  * The longest start of `value` that is a lookup followed by code, or null. Only the first 200
@@ -202,8 +219,10 @@ function replaceAssigned(value, marker, outside = NO_BRACKETS, annotation = fals
 }
 
 /** Whether the text before a value ends with `:` (an annotation or a key), not `=`. */
-function isAnnotation(lead) {
-  return /:\s*$/.test(lead);
+function isAnnotation(lead, offset, text) {
+  if (/:\s*$/.test(lead)) return true;
+  // `type Token = string;` defines a TypeScript type alias.
+  return typeof text === "string" && /(?:^|[^\w$])type[ \t]+$/.test(text.slice(Math.max(0, offset - 16), offset));
 }
 
 /** The assigned value from the ASSIGNED_VALUE groups, with the text between the separator and it. */
@@ -263,11 +282,11 @@ const SECRET_PATTERNS = [
   },
   {
     label: "generic-secret",
-    regex: new RegExp(String.raw`\b(?:api[_-]?key|secret|password|token)\b${SEPARATOR}${ASSIGNED_VALUE}`, "gi"),
+    regex: new RegExp(String.raw`\b(?:api[_-]?key|secret|password|token)\b${SEPARATOR}${ASSIGNED_VALUE}`, "gim"),
     replace: (match, ...groups) => {
       const { value, lead } = assigned(match, groups.slice(0, 3));
       const outside = /^["']/.test(value) ? NO_BRACKETS : bracketsBefore(groups[3], groups[4]);
-      if (isReference(value, outside, isAnnotation(lead))) return match;
+      if (isReference(value, outside, isAnnotation(lead, groups[3], groups[4]))) return match;
       const head = /^["']/.test(value) ? null : referencePrefix(value);
       if (head) return `${lead}${head}${redactSecrets(value.slice(head.length))}`;
       // A redacted value takes its name with it, as this rule always did.
@@ -276,11 +295,11 @@ const SECRET_PATTERNS = [
   },
   {
     label: "secret-value",
-    regex: new RegExp(String.raw`\b${CREDENTIAL_NAME}["']?${SEPARATOR}${ASSIGNED_VALUE}`, "gi"),
+    regex: new RegExp(String.raw`\b${CREDENTIAL_NAME}["']?${SEPARATOR}${ASSIGNED_VALUE}`, "gim"),
     replace: (match, ...groups) => {
       const { value, lead } = assigned(match, groups.slice(0, 3));
       const outside = /^["']/.test(value) ? NO_BRACKETS : bracketsBefore(groups[3], groups[4]);
-      return `${lead}${replaceAssigned(value, "[REDACTED:secret-value]", outside, isAnnotation(lead))}`;
+      return `${lead}${replaceAssigned(value, "[REDACTED:secret-value]", outside, isAnnotation(lead, groups[3], groups[4]))}`;
     }
   }
 ];
