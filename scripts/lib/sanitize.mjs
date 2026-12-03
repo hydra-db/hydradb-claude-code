@@ -56,17 +56,17 @@ const SEPARATOR = String.raw`(?:[ \t]*:|=(?![=>])|[ \t]+=(?![=>]))`;
 // A quoted value takes a bare tail that starts with `=` and touches it (`"token"==rest` is one
 // shell word), and a bare value that ends with `=` takes a quoted part that touches it
 // (`password=="x"`); both stop where a bare value stops. A YAML key that starts its line
-// (`password: correct horse battery`) takes more words (quoted parts included), up to a ` #`
-// comment or a word that ends with `,` or `;`. The spaces next to the
-// separator are bounded in the look-behind, so a padded line cannot make the scan quadratic.
-const YAML_VALUE_START = String.raw`(?<=^[ \t]{0,64}(?:-[ \t]{1,8})?["']?[\w.-]{1,128}["']?[ \t]{0,16}:[ \t]{0,16})`;
-const MORE_WORDS = String.raw`(?:(?<![,;])[ \t]+(?!#)(?:${QUOTED_VALUE}|${BARE_UNIT})+)*`;
+// (`password: correct, horse; battery`) takes all its words (quoted parts included), up to a
+// ` #` comment, with any number of spaces after the `:`. The look-behind for the key sits right
+// after the `:` and is bounded, so a padded line cannot make the scan quadratic.
+const YAML_KEY_BEFORE = String.raw`(?<=^[ \t]{0,64}(?:-[ \t]{1,8})?["']?[\w.-]{1,128}["']?[ \t]{0,16}:)`;
+const MORE_WORDS = String.raw`(?:[ \t]+(?!#)(?:${QUOTED_VALUE}|${BARE_UNIT})+)*`;
 const QUOTED_WORD = String.raw`(?:${QUOTED_VALUE})(?:=${BARE_UNIT}*)?`;
 const BARE_WORD = String.raw`${BARE_VALUE}(?:(?<==)(?:${QUOTED_VALUE}))?`;
 // A bare value that holds a credential name with a compact `==` / `===` / `=>` takes the rest of
 // its line (`DB_PASSWORD=token==abc more words`), like the compact rule does.
 const COMPACT_WORD = String.raw`[^\s"']{0,256}?(?<![\w.-])${CREDENTIAL_NAME}["']?(?:===|==|=>)[^\n]*`;
-const ASSIGNED_VALUE = String.raw`(?:[ \t]*(${QUOTED_WORD}|${COMPACT_WORD}|${YAML_VALUE_START}${BARE_VALUE}${MORE_WORDS}|${BARE_WORD})|[ \t]*\r?\n[ \t]*(?!${YAML_KEY_LINE})(${QUOTED_VALUE})|[ \t]*\r?\n[ \t]+(?!${YAML_KEY_LINE})(${BARE_VALUE}${MORE_WORDS}))`;
+const ASSIGNED_VALUE = String.raw`(?:${YAML_KEY_BEFORE}[ \t]*(${BARE_VALUE}${MORE_WORDS})|[ \t]*(${QUOTED_WORD}|${COMPACT_WORD}|${BARE_WORD})|[ \t]*\r?\n[ \t]*(?!${YAML_KEY_LINE})(${QUOTED_VALUE})|[ \t]*\r?\n[ \t]+(?!${YAML_KEY_LINE})(${BARE_VALUE}${MORE_WORDS}))`;
 
 // Values that only show where a secret is or what it looks like stay readable, quoted or not:
 // ${VAR}, $(cmd), <key>, {{ secret }}, %VAR%, your-api-key, xxxx, ***, ...
@@ -349,9 +349,9 @@ const SECRET_PATTERNS = [
     label: "generic-secret",
     regex: new RegExp(String.raw`\b${anyCase("(?:api[_-]?key|secret|password|token)")}\b${SEPARATOR}${ASSIGNED_VALUE}`, "gm"),
     replace: (match, ...groups) => {
-      const { value, lead } = assigned(match, groups.slice(0, 3));
-      const outside = /^["']/.test(value) ? NO_BRACKETS : bracketsBefore(groups[3], groups[4]);
-      if (isReference(value, outside, valueKind(match, lead, groups[3], groups[4]))) return match;
+      const { value, lead } = assigned(match, groups.slice(0, 4));
+      const outside = /^["']/.test(value) ? NO_BRACKETS : bracketsBefore(groups[4], groups[5]);
+      if (isReference(value, outside, valueKind(match, lead, groups[4], groups[5]))) return match;
       const head = /^["']/.test(value) ? null : referencePrefix(value);
       if (head) return `${lead}${head}${redactSecrets(value.slice(head.length))}`;
       // A redacted value takes its name with it, as this rule always did.
@@ -362,9 +362,9 @@ const SECRET_PATTERNS = [
     label: "secret-value",
     regex: new RegExp(String.raw`\b${CREDENTIAL_NAME}["']?${SEPARATOR}${ASSIGNED_VALUE}`, "gm"),
     replace: (match, ...groups) => {
-      const { value, lead } = assigned(match, groups.slice(0, 3));
-      const outside = /^["']/.test(value) ? NO_BRACKETS : bracketsBefore(groups[3], groups[4]);
-      return `${lead}${replaceAssigned(value, "[REDACTED:secret-value]", outside, valueKind(match, lead, groups[3], groups[4]))}`;
+      const { value, lead } = assigned(match, groups.slice(0, 4));
+      const outside = /^["']/.test(value) ? NO_BRACKETS : bracketsBefore(groups[4], groups[5]);
+      return `${lead}${replaceAssigned(value, "[REDACTED:secret-value]", outside, valueKind(match, lead, groups[4], groups[5]))}`;
     }
   },
   {
