@@ -620,7 +620,14 @@ const SECRETS = {
   "YAML password after a reference and an upper-case command word": ["password: $X;ECHO-", join("hunter2", "pass")],
   "YAML password after a boolean and an upper-case command word": ["password: true;ECHO;", join("hunter2", "pass")],
   "password with a brace and an upper-case command word": ["password={ECHO-", join("hunter2", "pass")],
-  "key inside a path": ["/abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz/", join("Q2xhdWRlQ29kZQx7", "Pz9Rk2Lm5Nv8Tb3Yw6")]
+  "key inside a path": ["/abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz/", join("Q2xhdWRlQ29kZQx7", "Pz9Rk2Lm5Nv8Tb3Yw6")],
+  "quoted password after a placeholder and a comma": ['token: xxxx, password: "', join("hunter2", "pass"), '"'],
+  "indented quoted password after a placeholder": ['  token: xxxx, password: "', join("hunter2", "pass"), '"'],
+  "password inside a placeholder-led YAML value": ['token: xxxx"password=', join("hunter2", "pass"), '"'],
+  "password inside a quoted placeholder-led value": ['token: "xxxx, password=', join("hunter2", "pass"), '"'],
+  "password after a your- placeholder in one word": ["token: your-key;password=", join("hunter2", "pass")],
+  "deeply indented YAML passphrase": [`${" ".repeat(80)}password: true `, join("hunter2", "pass")],
+  "deeply indented YAML list passphrase": [`${"\t".repeat(70)}- password: true `, join("hunter2", "pass")]
 };
 
 test("redaction removes every common secret shape before text leaves the machine", async () => {
@@ -670,7 +677,16 @@ test("redaction keeps ordinary coding text", async () => {
     "connect(password=fetchPassword(user))",
     "credentials:\n  public key format: pem\n  default provider: vault",
     "see src/platform/clients/GraphQLv2/HTTPClientFactory.ts",
-    "download https://cdn.example.com/releases/v2.3.1/MyAppInstaller-Setup-2.3.1-x64-Release.exe"
+    "download https://cdn.example.com/releases/v2.3.1/MyAppInstaller-Setup-2.3.1-x64-Release.exe",
+    "token: xxxx",
+    "API_TOKEN=xxxx-xxxx-xxxx",
+    "api_key: your-api-key-here",
+    "password: ***",
+    "token: ...",
+    'api_key: "your api key"',
+    "TOKEN=<your-token>",
+    `${" ".repeat(80)}token: true`,
+    `${" ".repeat(80)}password: \${DB_PASSWORD}`
   ];
   for (const text of ordinary) {
     assert.equal(redactSecrets(text), text);
@@ -733,6 +749,9 @@ test("redaction stays fast on long runs of name characters", async () => {
   redactSecrets("x token = string ".repeat(60000));
   redactSecrets(`password:${" ".repeat(64000)}x`);
   redactSecrets(`password:${" ".repeat(64000)}`);
+  redactSecrets(`${" ".repeat(64000)}password: true x`);
+  redactSecrets(`${" ".repeat(2000)}a.b.c.d.e.f.g.h.token: x\n`.repeat(200));
+  redactSecrets(`${" ".repeat(64000)}${"token:".repeat(10000)}`);
   assert.ok(Date.now() - started < 2000, `redaction took ${Date.now() - started} ms`);
 });
 

@@ -57,9 +57,10 @@ const SEPARATOR = String.raw`(?:[ \t]*:|=(?![=>])|[ \t]+=(?![=>]))`;
 // shell word), and a bare value that ends with `=` takes a quoted part that touches it
 // (`password=="x"`); both stop where a bare value stops. A YAML key that starts its line
 // (`password: correct, horse; battery`) takes all its words (quoted parts included), up to a
-// ` #` comment, with any number of spaces after the `:`. The look-behind for the key sits right
-// after the `:` and is bounded, so a padded line cannot make the scan quadratic.
-const YAML_KEY_BEFORE = String.raw`(?<=^[ \t]{0,64}(?:-[ \t]{1,8})?["']?[\w.-]{1,128}["']?[ \t]{0,16}:)`;
+// ` #` comment, with any number of spaces after the `:` and any indentation before the key. The
+// look-behind for the key sits right after the `:`; only the key and its padding are bounded, so
+// one key reads its indentation once and a padded line cannot make the scan quadratic.
+const YAML_KEY_BEFORE = String.raw`(?<=^[ \t]*(?:-[ \t]{1,8})?["']?[\w.-]{1,128}["']?[ \t]{0,16}:)`;
 const MORE_WORDS = String.raw`(?:[ \t]+(?!#)(?:${QUOTED_VALUE}|${BARE_UNIT})+)*`;
 const QUOTED_WORD = String.raw`(?:${QUOTED_VALUE})(?:=${BARE_UNIT}*)?`;
 const BARE_WORD = String.raw`${BARE_VALUE}(?:(?<==)(?:${QUOTED_VALUE}))?`;
@@ -70,6 +71,11 @@ const ASSIGNED_VALUE = String.raw`(?:${YAML_KEY_BEFORE}[ \t]*((?:${BARE_UNIT})(?
 
 // Values that only show where a secret is or what it looks like stay readable, quoted or not:
 // ${VAR}, $(cmd), <key>, {{ secret }}, %VAR%, your-api-key, xxxx, ***, ...
+// A placeholder must be the whole value. A placeholder word (xxxx, ***, ...) is one word, and
+// `your` takes only plain words after it (`your api key here`); a quote, `=` or `:` after the
+// placeholder (`xxxx, password: "..."`, `xxxx"password=..."`) is more text, so the value is a
+// literal.
+const PLACEHOLDER_WORDS = String.raw`(?:your(?:[-_ ][A-Za-z0-9_-]+)+|(?:x{4}|\*{3}|\.{3})[^\s"'=:]*)$`;
 // A shell expansion counts only with no default or a default that is itself a variable or an
 // argument (`${TOKEN}`, `${1}`, `${!NAME}`, `${TOKEN:-}`, `${TOKEN:-$FALLBACK}`, `${TOKEN:-$1}`);
 // `${TOKEN:-hunter2}` holds a literal.
@@ -78,13 +84,13 @@ const ASSIGNED_VALUE = String.raw`(?:${YAML_KEY_BEFORE}[ \t]*((?:${BARE_UNIT})(?
 const SHELL_EXPANSION = String.raw`\$\{!?(?:[A-Za-z_]\w*|\d+)(?::?[-=?+](?:\$(?:[A-Za-z_]\w*|\{(?:[A-Za-z_]\w*|\d+)\}|\d))?)?\}`;
 const NAMED_EXPANSION = String.raw`\$\{[A-Za-z_]\w*(?::?[-=?+](?:\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\}))?)?\}`;
 const PLACEHOLDER_VALUE = new RegExp(
-  String.raw`^(?:$|\[REDACTED|${SHELL_EXPANSION}$|\$\([^)]*\)$|<[^>]*>$|\{\{[^}]*\}\}$|%[A-Za-z_]\w*%$|your[-_ ]|x{4}|\*{3}|\.{3})`,
+  String.raw`^(?:$|\[REDACTED|${SHELL_EXPANSION}$|\$\([^)]*\)$|<[^>]*>$|\{\{[^}]*\}\}$|%[A-Za-z_]\w*%$|${PLACEHOLDER_WORDS})`,
   "i"
 );
 // Inside quotes only plain placeholders count. A single-quoted `${...}` is literal text in a
 // shell, and a JSON string is always literal; a double-quoted `${NAME}` is kept as a reference,
 // but not `${1}` or `${!NAME}`, which are as likely to be a literal there.
-const QUOTED_PLACEHOLDER = new RegExp(String.raw`^(?:$|\[REDACTED|<[^>]*>$|\{\{[^}]*\}\}$|%[A-Za-z_]\w*%$|your[-_ ]|x{4}|\*{3}|\.{3})`, "i");
+const QUOTED_PLACEHOLDER = new RegExp(String.raw`^(?:$|\[REDACTED|<[^>]*>$|\{\{[^}]*\}\}$|%[A-Za-z_]\w*%$|${PLACEHOLDER_WORDS})`, "i");
 // A command substitution is not kept: its command can hold the literal (`"$(printf <literal>)"`),
 // and in JSON the same text is a literal.
 const DOUBLE_QUOTED_REFERENCE = new RegExp(String.raw`^${NAMED_EXPANSION}$`);
@@ -130,9 +136,6 @@ function isReference(value, outside = NO_BRACKETS, annotation = false) {
     // A quoted word of 1 to 3 lowercase letters is a code literal (`const token = "if"`).
     return /^[a-z]{1,3}$/.test(inner);
   }
-  // A multi-word value with another assignment in it (`xxxx, password="..."`) is never only a
-  // placeholder or a reference.
-  if (/\s/.test(inner) && /[=:]/.test(inner)) return false;
   if (PLACEHOLDER_VALUE.test(inner)) return true;
   // A YAML value (`password: f(x)` alone on its line) is text, not code, so a call is a literal.
   if (annotation === "yaml" && inner.includes("(")) return false;
