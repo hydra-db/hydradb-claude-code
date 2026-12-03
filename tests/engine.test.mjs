@@ -574,6 +574,10 @@ const SECRETS = {
   "equals-prefixed password after another binding": ["export APP_ENV=prod DB_PASSWORD==", join("hunter2", "pass")],
   "call-shaped password after a reference": ["DB_PASSWORD=$X;f(", join("hunter2", "pass)")],
   "type-named password after shell type": ["export type DB_PASSWORD=", join("str", "ing")],
+  "password in a command substitution": ['DB_PASSWORD="$(printf ', join("hunter2", "pass"), ')"'],
+  "JSON password shaped like a command substitution": ['{"db_password": "$(', join("hunter2", "pass"), ')"}'],
+  "quoted password after a compact arrow": ['items.map(token=>password="', join("hunter2", "pass"), '")'],
+  "equals-prefixed lower-case password at line start": ["db_password==", join("hunter2", "pass")],
   "key inside a path": ["/abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz/", join("Q2xhdWRlQ29kZQx7", "Pz9Rk2Lm5Nv8Tb3Yw6")]
 };
 
@@ -659,7 +663,10 @@ test("redaction keeps the references and code around a redacted value", async ()
     ['API_TOKEN="${API_TOKEN_FILE}"; DB_PASSWORD=${!PASSWORD_ENV}; TOKEN=${API_TOKEN:-$1}', 'API_TOKEN="${API_TOKEN_FILE}"; DB_PASSWORD=${!PASSWORD_ENV}; TOKEN=${API_TOKEN:-$1}'],
     ["if (token===undefined) return; items.map(token=>token.id);", "if (token===undefined) return; items.map(token=>token.id);"],
     ["type Token = string;", "type Token = string;"],
-    ['DB_PASSWORD="$(cat /run/secrets/db_password)"', 'DB_PASSWORD="$(cat /run/secrets/db_password)"'],
+    ['DB_PASSWORD="$(cat /run/secrets/db_password)"', 'DB_PASSWORD="[REDACTED:secret-value]"'],
+    ["type Token=string;", "type Token=string;"],
+    ["namespace Auth { type Token = string; }", "namespace Auth { type Token = string; }"],
+    ["const ok = (apiToken===undefined);", "const ok = (apiToken===undefined);"],
     ["if (token == null) return;", "if (token == null) return;"]
   ];
   for (const [text, expected] of cases) {
@@ -675,6 +682,10 @@ test("redaction stays fast on long runs of name characters", async () => {
   redactSecrets(`token=${"${".repeat(50000)}`);
   redactSecrets("f(password=hunter2pass); ".repeat(20000));
   redactSecrets(`{${'"token": null, '.repeat(20000)}}`);
+  redactSecrets(`f(${"token=>".repeat(50000)}x)`);
+  redactSecrets(`if(${"token==".repeat(50000)}null)`);
+  redactSecrets(`${"x".repeat(200000)} token=>a token=>b token=>c`.repeat(5));
+  redactSecrets("x token = string ".repeat(60000));
   assert.ok(Date.now() - started < 2000, `redaction took ${Date.now() - started} ms`);
 });
 
