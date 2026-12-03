@@ -39,7 +39,7 @@ const CREDENTIAL_NAME = `[A-Za-z0-9_.-]{0,64}${anyCase("(?:secret|token|passw(?:
 // A shell expansion `${NAME:-default}` is one unit. A bare word of any length counts; short
 // words that are not secrets (`true`, `no`, `str`) are references below.
 const QUOTED_VALUE = String.raw`"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'`;
-const NEXT_STATEMENT = String.raw`\[REDACTED:|(?:(?<=[;,{(])|(?<=&&)|(?<=\|\|))(?:[A-Za-z_][\w.-]{0,64}[ \t]*[:=]|${anyCase("(?:export|unset|set|then|fi|do|done|echo|cd)")}(?=[ \t]|$))|(?<=[&|])[A-Za-z_][\w.-]{0,64}[ \t]*=[ \t]*["']|(?<![\w.-])${CREDENTIAL_NAME}["']?(?:===|==|=>)`;
+const NEXT_STATEMENT = String.raw`\[REDACTED:|(?:(?<=[;,{(])|(?<=&&)|(?<=\|\|))(?:[A-Za-z_][\w.-]{0,64}[ \t]*[:=]|${anyCase("(?:export|unset|set|then|fi|do|done|echo|cd)")}(?=[ \t]|$))|(?<=[&|])[A-Za-z_][\w.-]{0,64}[ \t]*=[ \t]*["']`;
 const BARE_UNIT = String.raw`(?:\$\{[^}\s"']{0,128}\}|(?!${NEXT_STATEMENT})[^\s"'])`;
 const BARE_VALUE = String.raw`${BARE_UNIT}+`;
 // A line that starts with a YAML key: a quoted key (`"token": ...`) or a bare one- or multi-word
@@ -51,13 +51,22 @@ const YAML_KEY_LINE = String.raw`(?:"[^"\n]*"|'[^'\n]*'|[^\s"'#:][^\n:#"']*)[ \t
 // unindented line belongs to another setting (`DB_PASSWORD=` then `DB_HOST=...`), and an indented
 // line that starts with a YAML key (`password:` then `  algorithm: bcrypt`) is a nested setting.
 // `name:` or `name=`. A `==`, `===` or `=>` right after a name is not a separator here; the
-// "compact-operator" rule below handles it first.
+// compact `==` / `===` / `=>` rule at the end of SECRET_PATTERNS handles it.
 const SEPARATOR = String.raw`(?:[ \t]*:|=(?![=>])|[ \t]+=(?![=>]))`;
-// A quoted value takes a `=` / `>` tail that touches it (`"token"==rest` is one shell word). A
-// YAML key that starts its line (`password: correct horse battery`) takes its value to the end
-// of the line, before a ` #` comment.
-const YAML_VALUE_START = String.raw`(?<=^[ \t]*(?:-[ \t]+)?["']?[\w.-]{1,128}["']?[ \t]*:[ \t]*)`;
-const ASSIGNED_VALUE = String.raw`(?:[ \t]*((?:${QUOTED_VALUE})(?:[=>][^\s"']*)?|${YAML_VALUE_START}${BARE_VALUE}(?:[ \t]+(?!#)${BARE_VALUE})*|${BARE_VALUE})|[ \t]*\r?\n[ \t]*(?!${YAML_KEY_LINE})(${QUOTED_VALUE})|[ \t]*\r?\n[ \t]+(?!${YAML_KEY_LINE})(${BARE_VALUE}))`;
+// A quoted value takes a bare tail that starts with `=` and touches it (`"token"==rest` is one
+// shell word), and a bare value that ends with `=` takes a quoted part that touches it
+// (`password=="x"`); both stop where a bare value stops. A YAML key that starts its line
+// (`password: correct horse battery`) takes more words, up to a ` #` comment, a word that ends
+// with `,` or `;`, or a word that starts another `name:` / `name=`. The spaces next to the
+// separator are bounded in the look-behind, so a padded line cannot make the scan quadratic.
+const YAML_VALUE_START = String.raw`(?<=^[ \t]{0,64}(?:-[ \t]{1,8})?["']?[\w.-]{1,128}["']?[ \t]{0,16}:[ \t]{0,16})`;
+const MORE_WORDS = String.raw`(?:(?<![,;])[ \t]+(?!#|[A-Za-z_][\w.-]{0,64}[ \t]*[:=])${BARE_VALUE})*`;
+const QUOTED_WORD = String.raw`(?:${QUOTED_VALUE})(?:=${BARE_UNIT}*)?`;
+const BARE_WORD = String.raw`${BARE_VALUE}(?:(?<==)(?:${QUOTED_VALUE}))?`;
+// A bare value that holds a credential name with a compact `==` / `===` / `=>` takes the rest of
+// its line (`DB_PASSWORD=token==abc more words`), like the compact rule does.
+const COMPACT_WORD = String.raw`[^\s"']{0,256}?(?<![\w.-])${CREDENTIAL_NAME}["']?(?:===|==|=>)[^\n]*`;
+const ASSIGNED_VALUE = String.raw`(?:[ \t]*(${QUOTED_WORD}|${COMPACT_WORD}|${YAML_VALUE_START}${BARE_VALUE}${MORE_WORDS}|${BARE_WORD})|[ \t]*\r?\n[ \t]*(?!${YAML_KEY_LINE})(${QUOTED_VALUE})|[ \t]*\r?\n[ \t]+(?!${YAML_KEY_LINE})(${BARE_VALUE}${MORE_WORDS}))`;
 
 // Values that only show where a secret is or what it looks like stay readable, quoted or not:
 // ${VAR}, $(cmd), <key>, {{ secret }}, %VAR%, your-api-key, xxxx, ***, ...
@@ -367,7 +376,7 @@ const SECRET_PATTERNS = [
     // same name (`token=>token.id`). One pass, no rescan: the match ends at the line end. It runs
     // after the assignment rules, so a quoted value that holds `token==` is already redacted.
     label: "secret-value",
-    regex: new RegExp(String.raw`(\b(${CREDENTIAL_NAME})["']?(?:===|==(?!=)|=>))(?!(?:undefined|null|true|false)(?:[ \t)\]};,&|\r\n]|$)|(?<==>)\2(?:\??\.|\[))[^\n]+`, "g"),
+    regex: new RegExp(String.raw`(\b(${CREDENTIAL_NAME})["']?(?:===|==(?!=)|=>))(?!(?:undefined|null|true|false)(?:[ \t)\];,&|\r\n]|$)|(?<==>)\2[.[])[^\n]+`, "g"),
     keep: 1
   }
 ];

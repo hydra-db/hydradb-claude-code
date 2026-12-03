@@ -601,6 +601,14 @@ const SECRETS = {
   "multi-word YAML password": ["password: correct ", join("horse ", "battery")],
   "multi-word password after a compact comparison": ["DB_PASSWORD=token==abc ", join("hunter2", "pass")],
   "multi-word YAML password after a compact comparison": ["password: token==abc ", join("hunter2", "pass")],
+  "password shaped like an exempt comparison": ["DB_PASSWORD=token==", join("nu", "ll")],
+  "password shaped like an arrow member read": ["DB_PASSWORD=token=>token.", join("hunter2", "pass")],
+  "password that ends with a compact operator": ["DB_PASSWORD=", join("token", "==")],
+  "equals-prefixed password with a keyword and a brace": ["DB_PASSWORD==null}", join("hunter2", "pass")],
+  "equals-prefixed password with an optional member read": ["token=>token?.", join("hunter2", "pass")],
+  "second quoted password after a quoted tail": ['DB_PASSWORD="first"==x;API_TOKEN="', join("hunter2", "pass"), '"'],
+  "quoted password after a reference on an object line": ['token: process.env.T, password: "', join("hunter2", "pass"), '"'],
+  "next-line YAML passphrase": ["password:\n  true ", join("hunter2", "pass")],
   "call-shaped YAML password with a comment": ["password: ", join("hunter(", "2pass)"), " # rotate"],
   "YAML password after a reference and an upper-case command word": ["password: $X;ECHO-", join("hunter2", "pass")],
   "YAML password after a boolean and an upper-case command word": ["password: true;ECHO;", join("hunter2", "pass")],
@@ -697,8 +705,6 @@ test("redaction keeps the references and code around a redacted value", async ()
     ["$env:DB_PASSWORD=$pw;ECHO Ready", "$env:DB_PASSWORD=$pw;ECHO Ready"],
     ["if (process.env.API_TOKEN===undefined) return;", "if (process.env.API_TOKEN===undefined) return;"],
     ["const token=getToken(user,DONE);", "const token=getToken(user,DONE);"],
-    ["items.map(token=>token?.id); updateCache();", "items.map(token=>token?.id); updateCache();"],
-    ["const f = () => {return token==null}", "const f = () => {return token==null}"],
     ["if (token == null) return;", "if (token == null) return;"]
   ];
   for (const [text, expected] of cases) {
@@ -718,6 +724,8 @@ test("redaction stays fast on long runs of name characters", async () => {
   redactSecrets(`if(${"token==".repeat(50000)}null)`);
   redactSecrets(`${"x".repeat(200000)} token=>a token=>b token=>c`.repeat(5));
   redactSecrets("x token = string ".repeat(60000));
+  redactSecrets(`password:${" ".repeat(64000)}x`);
+  redactSecrets(`password:${" ".repeat(64000)}`);
   assert.ok(Date.now() - started < 2000, `redaction took ${Date.now() - started} ms`);
 });
 
