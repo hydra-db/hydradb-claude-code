@@ -610,6 +610,8 @@ const SECRETS = {
   "quoted password after a reference on an object line": ['token: process.env.T, password: "', join("hunter2", "pass"), '"'],
   "next-line YAML passphrase": ["password:\n  true ", join("hunter2", "pass")],
   "YAML value with an assignment-like word": ['db_password: x y="', join("hunter2", "pass"), '"'],
+  "YAML password with a compact comparison and a quoted part": ['password: token=="', join("hunter2", "pass"), '"'],
+  "password after a placeholder on a YAML line": ['token: xxxx, password="', join("hunter2", "pass"), '"'],
   "aligned YAML passphrase": ["password:                 true ", join("hunter2", "pass")],
   "YAML passphrase with a semicolon": ["password: true; ", join("hunter2", "pass")],
   "YAML passphrase with a comma": ["db_password: correct, ", join("horse ", "battery")],

@@ -66,7 +66,7 @@ const BARE_WORD = String.raw`${BARE_VALUE}(?:(?<==)(?:${QUOTED_VALUE}))?`;
 // A bare value that holds a credential name with a compact `==` / `===` / `=>` takes the rest of
 // its line (`DB_PASSWORD=token==abc more words`), like the compact rule does.
 const COMPACT_WORD = String.raw`[^\s"']{0,256}?(?<![\w.-])${CREDENTIAL_NAME}["']?(?:===|==|=>)[^\n]*`;
-const ASSIGNED_VALUE = String.raw`(?:${YAML_KEY_BEFORE}[ \t]*(${BARE_VALUE}${MORE_WORDS})|[ \t]*(${QUOTED_WORD}|${COMPACT_WORD}|${BARE_WORD})|[ \t]*\r?\n[ \t]*(?!${YAML_KEY_LINE})(${QUOTED_VALUE})|[ \t]*\r?\n[ \t]+(?!${YAML_KEY_LINE})(${BARE_VALUE}${MORE_WORDS}))`;
+const ASSIGNED_VALUE = String.raw`(?:${YAML_KEY_BEFORE}[ \t]*((?:${BARE_UNIT})(?:${QUOTED_VALUE}|${BARE_UNIT})*${MORE_WORDS})|[ \t]*(${QUOTED_WORD}|${COMPACT_WORD}|${BARE_WORD})|[ \t]*\r?\n[ \t]*(?!${YAML_KEY_LINE})(${QUOTED_VALUE})|[ \t]*\r?\n[ \t]+(?!${YAML_KEY_LINE})(${BARE_VALUE}${MORE_WORDS}))`;
 
 // Values that only show where a secret is or what it looks like stay readable, quoted or not:
 // ${VAR}, $(cmd), <key>, {{ secret }}, %VAR%, your-api-key, xxxx, ***, ...
@@ -130,6 +130,9 @@ function isReference(value, outside = NO_BRACKETS, annotation = false) {
     // A quoted word of 1 to 3 lowercase letters is a code literal (`const token = "if"`).
     return /^[a-z]{1,3}$/.test(inner);
   }
+  // A multi-word value with another assignment in it (`xxxx, password="..."`) is never only a
+  // placeholder or a reference.
+  if (/\s/.test(inner) && /[=:]/.test(inner)) return false;
   if (PLACEHOLDER_VALUE.test(inner)) return true;
   // A YAML value (`password: f(x)` alone on its line) is text, not code, so a call is a literal.
   if (annotation === "yaml" && inner.includes("(")) return false;
