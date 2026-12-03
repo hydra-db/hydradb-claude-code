@@ -562,6 +562,9 @@ const SECRETS = {
   "literal shell fallback": ["DB_PASSWORD=${DB_PASSWORD:-", join("hunter2", "pass"), "}"],
   "quoted password after a single pipe": ['password=x|token="', join("hunter2", "pass"), '"'],
   "quoted password after a single ampersand": ['token=$T&password="', join("hunter2", "pass"), '"'],
+  "password that starts with an equals sign": ["DB_PASSWORD==", join("hunter2", "pass")],
+  "password that looks like a type and brackets": ["DB_PASSWORD=", join("str", "):")],
+  "password that looks like a type": ["DB_PASSWORD=", join("str", "ing")],
   "key inside a path": ["/abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz/", join("Q2xhdWRlQ29kZQx7", "Pz9Rk2Lm5Nv8Tb3Yw6")]
 };
 
@@ -643,7 +646,9 @@ test("redaction keeps the references and code around a redacted value", async ()
     ["def f(password: Optional[str], retries: int):", "def f(password: Optional[str], retries: int):"],
     ["TOKEN=$(get_token)&& run", "TOKEN=$(get_token)&& run"],
     ["const t={token:process.env.T};if (t) use(t)", "const t={token:process.env.T};if (t) use(t)"],
-    ["const t={token:process.env.T};return;", "const t={token:process.env.T};return;"]
+    ["const t={token:process.env.T};return;", "const t={token:process.env.T};return;"],
+    ['API_TOKEN="${1}"; DB_PASSWORD=${!PASSWORD_ENV}; TOKEN=${API_TOKEN:-$1}', 'API_TOKEN="${1}"; DB_PASSWORD=${!PASSWORD_ENV}; TOKEN=${API_TOKEN:-$1}'],
+    ["if (token == null) return;", "if (token == null) return;"]
   ];
   for (const [text, expected] of cases) {
     assert.equal(redactSecrets(text), expected);
