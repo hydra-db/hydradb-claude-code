@@ -619,7 +619,12 @@ test("redaction keeps the references and code around a redacted value", async ()
     [`connect({token:process.env.TOKEN});connect({password:"${secret}"})`, "connect({token:process.env.TOKEN});connect({[REDACTED:generic-secret]})"],
     [`connect(password=${secret})`, "connect([REDACTED:generic-secret])"],
     [`DB_PASSWORD=${secret};export DEBUG=1`, "DB_PASSWORD=[REDACTED:secret-value];export DEBUG=1"],
-    [`api_token: "${secret}"`, 'api_token: "[REDACTED:secret-value]"']
+    [`api_token: "${secret}"`, 'api_token: "[REDACTED:secret-value]"'],
+    [`token=$X;password="${secret}"`, "token=$X;[REDACTED:generic-secret]"],
+    [`token=$SESSION_TOKEN&&password="${secret}"`, "token=$SESSION_TOKEN&&[REDACTED:generic-secret]"],
+    [`TOKEN=ab;PASSWORD='${secret}'`, "[REDACTED:generic-secret];[REDACTED:generic-secret]"],
+    ["const t={token:process.env.T};return t", "const t={token:process.env.T};return t"],
+    ["type Auth = {token:string};", "type Auth = {token:string};"]
   ];
   for (const [text, expected] of cases) {
     assert.equal(redactSecrets(text), expected);

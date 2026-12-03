@@ -6,15 +6,16 @@ const CREDENTIAL_NAME =
   "[A-Za-z0-9_.-]{0,64}(?:secret|token|passw(?:or)?d|pwd|api[_-]?key|access[_-]?key|private[_-]?key|credentials?)";
 
 // An assigned value: a whole quoted string of any length (spaces and punctuation included), or a
-// bare word of 4 or more characters up to the next space or quote. A bare word keeps all its
-// punctuation. After its first 4 characters it ends only where the next assignment (`name=`,
-// `name:`) or shell command starts right after a statement separator (`;`, `,`, `{`, `(`), or at
-// an earlier redaction marker, so `token=$X;password=...` and `{token:process.env.T});
-// f({password:"..."})` leave the next credential to its own match, while `ab!cd=efgh` and
-// `abcd/efgh=` stay one value.
+// bare word up to the next space or quote. A bare word keeps all its punctuation, but it ends
+// where the next assignment (`name=`, `name:`) or shell command starts right after a statement
+// separator (`;`, `,`, `{`, `(`, `&&`, `||`), or at an earlier redaction marker, so
+// `token=$X;password="..."` and `{token:process.env.T});f({password:"..."})` leave the next
+// credential to its own match, while `ab!cd=efgh` and `abcd/efgh=` stay one value. A bare word
+// has 4 or more characters, or fewer when such a boundary ends it (`$X;` before `password=`).
 const QUOTED_VALUE = String.raw`"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'`;
-const NEXT_STATEMENT = String.raw`\[REDACTED:|(?<=[;,{(])(?:[A-Za-z_][\w.-]{0,64}[ \t]*[:=]|(?:export|unset|set|then|fi|do|done|echo|cd)\b)`;
-const BARE_VALUE = String.raw`[^\s"']{4}(?:(?!${NEXT_STATEMENT})[^\s"'])*`;
+const NEXT_STATEMENT = String.raw`\[REDACTED:|(?<=[;,{(&|])(?:[A-Za-z_][\w.-]{0,64}[ \t]*[:=]|(?:export|unset|set|then|fi|do|done|echo|cd)\b)`;
+const BARE_CHAR = String.raw`(?:(?!${NEXT_STATEMENT})[^\s"'])`;
+const BARE_VALUE = String.raw`${BARE_CHAR}{4,}|${BARE_CHAR}{1,3}(?=${NEXT_STATEMENT})`;
 // A line that starts with a YAML key: a quoted key (`"token": ...`) or a bare one- or multi-word
 // key (`algorithm: bcrypt`, `public key format: pem`). A quoted value with `: ` inside is not a
 // key (`"correct horse: battery"`), and a `#` starts a comment (`hunter2 # note: rotate`).
@@ -63,26 +64,30 @@ function isReference(value) {
   return CODE_REFERENCE.test(inner) || UPPER_CASE_NAME.test(inner);
 }
 
-/** The `)` characters at the end of `value` that no `(` in it opened. */
-function unopenedClosers(value) {
-  const trailing = /\)+$/.exec(value)?.[0] ?? "";
-  const opened = (value.match(/\(/g) || []).length;
-  const closed = (value.match(/\)/g) || []).length;
-  return trailing.slice(0, Math.max(0, Math.min(trailing.length, closed - opened)));
-}
+const OPENER = { ")": "(", "]": "[", "}": "{" };
 
 /**
- * The end of a bare value that belongs to the code around it: closing parentheses the value
- * never opened, with the separators after them (`str):` in `def f(password: str):`), or one
- * trailing comma or semicolon (`$PW,` in `f(password=$PW,retries=3)`).
+ * The end of a bare value that belongs to the code around it: closing brackets the value never
+ * opened, with the separators after them (`str):` in `def f(password: str):`, `string};` in
+ * `{token:string};`), or one trailing separator (`$PW,` in `f(password=$PW,x=3)`, `$T&&` in
+ * `token=$T&&password=...`).
  */
 function codeTail(value) {
-  const separated = /^(.*?)(\)+)([,;:]*)$/s.exec(value);
-  if (separated) {
-    const closers = unopenedClosers(`${separated[1]}${separated[2]}`);
-    if (closers) return value.slice(value.length - closers.length - separated[3].length);
+  const candidate = /(?:[)\]}][)\]},;:&|]*|[,;]|&&|\|\|)$/.exec(value)?.[0] ?? "";
+  for (let start = 0; start < candidate.length; start++) {
+    const tail = candidate.slice(start);
+    if (tail.length === value.length) continue;
+    if (!/^[)\]}]/.test(tail)) {
+      if (/^(?:[,;]|&&|\|\|)$/.test(tail)) return tail;
+      continue;
+    }
+    const head = value.slice(0, value.length - tail.length);
+    const closesOutside = [...new Set(tail.replace(/[^)\]}]/g, ""))].every(
+      (closer) => head.split(OPENER[closer]).length <= head.split(closer).length
+    );
+    if (closesOutside) return tail;
   }
-  return /[^,;][,;]$/.test(value) ? value.slice(-1) : "";
+  return "";
 }
 
 // A lookup that can start a value followed by more code: $VAR, process.env.X, os.environ[...],
@@ -100,8 +105,10 @@ const LEADING_LOOKUP = new RegExp(
     ")$"
 );
 // What may follow such a lookup: closing brackets and separators, then nothing or the start of
-// more code (a call, a member, an opening bracket), as in `process.env.T});connect({`.
-const CODE_AFTER_LOOKUP = /^[)}\];,]+(?:$|[A-Za-z_$][\w$.]*[({.[]|[({[])/;
+// more code (a statement keyword, a call, a member, an opening bracket), as in
+// `process.env.T});connect({` or `process.env.T;return`.
+const CODE_AFTER_LOOKUP =
+  /^[)}\];,]+(?:$|(?:return|break|continue|throw|yield|await|const|let|var|if|else)\b|[A-Za-z_$][\w$.]*[({.[]|[({[])/;
 
 /**
  * The longest start of `value` that is a lookup followed by code, or null. Only the first 200
