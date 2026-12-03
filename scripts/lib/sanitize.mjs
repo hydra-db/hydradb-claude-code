@@ -10,12 +10,13 @@ const CREDENTIAL_NAME =
 // where the next assignment (`name=`, `name:`) or shell command starts right after a statement
 // separator (`;`, `,`, `{`, `(`, `&&`, `||`), or at an earlier redaction marker, so
 // `token=$X;password="..."` and `{token:process.env.T});f({password:"..."})` leave the next
-// credential to its own match, while `ab!cd=efgh` and `abcd/efgh=` stay one value. A bare word
-// has 4 or more characters, or fewer when such a boundary ends it (`$X;` before `password=`).
+// credential to its own match, while `ab!cd=efgh`, `abcd/efgh=` and `ab&cd=efgh` stay one value.
+// A shell expansion `${NAME:-default}` is one unit. A bare word of any length counts; short
+// words that are not secrets (`true`, `no`, `str`) are references below.
 const QUOTED_VALUE = String.raw`"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'`;
-const NEXT_STATEMENT = String.raw`\[REDACTED:|(?<=[;,{(&|])(?:[A-Za-z_][\w.-]{0,64}[ \t]*[:=]|(?:export|unset|set|then|fi|do|done|echo|cd)\b)`;
-const BARE_CHAR = String.raw`(?:(?!${NEXT_STATEMENT})[^\s"'])`;
-const BARE_VALUE = String.raw`${BARE_CHAR}{4,}|${BARE_CHAR}{1,3}(?=${NEXT_STATEMENT})`;
+const NEXT_STATEMENT = String.raw`\[REDACTED:|(?:(?<=[;,{(])|(?<=&&)|(?<=\|\|))(?:[A-Za-z_][\w.-]{0,64}[ \t]*[:=]|(?:export|unset|set|then|fi|do|done|echo|cd)\b)`;
+const BARE_UNIT = String.raw`(?:\$\{[^}\s"']{0,128}\}|(?!${NEXT_STATEMENT})[^\s"'])`;
+const BARE_VALUE = String.raw`${BARE_UNIT}+`;
 // A line that starts with a YAML key: a quoted key (`"token": ...`) or a bare one- or multi-word
 // key (`algorithm: bcrypt`, `public key format: pem`). A quoted value with `: ` inside is not a
 // key (`"correct horse: battery"`), and a `#` starts a comment (`hunter2 # note: rotate`).
@@ -53,9 +54,9 @@ const CODE_REFERENCE = new RegExp(
 // check is case-sensitive: `correct_horse_battery_staple` is a password.
 const UPPER_CASE_NAME = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/;
 
-function isReference(value) {
+function isReference(value, before = "") {
   const quoted = /^["']/.test(value);
-  const inner = (quoted ? value.slice(1, -1) : value.slice(0, value.length - codeTail(value).length)).trim();
+  const inner = (quoted ? value.slice(1, -1) : value.slice(0, value.length - codeTail(value, before).length)).trim();
   if (PLACEHOLDER_VALUE.test(inner)) return true;
   // A quoted word of 1 to 3 lowercase letters is a code literal (`const token = "if"`).
   if (quoted) return /^[a-z]{1,3}$/.test(inner);
@@ -65,27 +66,46 @@ function isReference(value) {
 }
 
 const OPENER = { ")": "(", "]": "[", "}": "{" };
+const BRACKETS = "()[]{}";
+
+function bracketCounts(text) {
+  const counts = Object.fromEntries([...BRACKETS].map((ch) => [ch, 0]));
+  for (const ch of text) if (ch in counts) counts[ch]++;
+  return counts;
+}
 
 /**
  * The end of a bare value that belongs to the code around it: closing brackets the value never
- * opened, with the separators after them (`str):` in `def f(password: str):`, `string};` in
- * `{token:string};`), or one trailing separator (`$PW,` in `f(password=$PW,x=3)`, `$T&&` in
- * `token=$T&&password=...`).
+ * opened and that the text before the assignment on its line did open, with the separators after
+ * them (`str):` in `def f(password: str):`, `string};` in `type A = {token:string};`), or one
+ * trailing separator (`$PW,` in `f(password=$PW,x=3)`, `$T&&` in `token=$T&&password=...`).
+ * Linear in the length of the value.
+ * @param before the text before the assignment on the same line
  */
-function codeTail(value) {
+function codeTail(value, before = "") {
   const candidate = /(?:[)\]}][)\]},;:&|]*|[,;]|&&|\|\|)$/.exec(value)?.[0] ?? "";
+  if (!candidate || candidate.length === value.length) return "";
+  if (!/^[)\]}]/.test(candidate) && !/[)\]}]/.test(candidate)) {
+    return /^(?:[,;]|&&|\|\|)$/.test(candidate) ? candidate : "";
+  }
+  const outside = bracketCounts(before);
+  const head = bracketCounts(value.slice(0, value.length - candidate.length));
+  const tail = bracketCounts(candidate);
+  // Walk the tail from its start: one character moves from the tail to the head at each step.
   for (let start = 0; start < candidate.length; start++) {
-    const tail = candidate.slice(start);
-    if (tail.length === value.length) continue;
-    if (!/^[)\]}]/.test(tail)) {
-      if (/^(?:[,;]|&&|\|\|)$/.test(tail)) return tail;
-      continue;
+    if (start > 0) {
+      const moved = candidate[start - 1];
+      if (moved in head) {
+        head[moved]++;
+        tail[moved]--;
+      }
     }
-    const head = value.slice(0, value.length - tail.length);
-    const closesOutside = [...new Set(tail.replace(/[^)\]}]/g, ""))].every(
-      (closer) => head.split(OPENER[closer]).length <= head.split(closer).length
+    if (!")]}".includes(candidate[start])) continue;
+    const ok = Object.entries(OPENER).every(
+      // Every closer in the tail closes nothing inside the value, and something before it.
+      ([closer, opener]) => !tail[closer] || (head[opener] <= head[closer] && tail[closer] <= outside[opener] - outside[closer])
     );
-    if (closesOutside) return tail;
+    if (ok) return candidate.slice(start);
   }
   return "";
 }
@@ -108,7 +128,7 @@ const LEADING_LOOKUP = new RegExp(
 // more code (a statement keyword, a call, a member, an opening bracket), as in
 // `process.env.T});connect({` or `process.env.T;return`.
 const CODE_AFTER_LOOKUP =
-  /^[)}\];,]+(?:$|(?:return|break|continue|throw|yield|await|const|let|var|if|else)\b|[A-Za-z_$][\w$.]*[({.[]|[({[])/;
+  /^[)}\];,]+(?:$|(?:return|break|continue|throw|yield|await|const|let|var|else)$|[A-Za-z_$][\w$.]*[({.[]|[({[])/;
 
 /**
  * The longest start of `value` that is a lookup followed by code, or null. Only the first 200
@@ -127,8 +147,8 @@ function referencePrefix(value) {
  * Replace an assigned value: keep a reference, keep a reference at the start and redact what
  * follows it on its own, or replace the whole value with the marker.
  */
-function replaceAssigned(value, marker) {
-  if (isReference(value)) return value;
+function replaceAssigned(value, marker, before = "") {
+  if (isReference(value, before)) return value;
   const quote = /^["']/.test(value) ? value[0] : "";
   if (!quote) {
     const head = referencePrefix(value);
@@ -136,7 +156,12 @@ function replaceAssigned(value, marker) {
   }
   // Closing parentheses at the end that the value never opened belong to the code around it
   // (`connect(password=x)`); they stay after the marker.
-  return `${quote}${marker}${quote}${quote ? "" : codeTail(value)}`;
+  return `${quote}${marker}${quote}${quote ? "" : codeTail(value, before)}`;
+}
+
+/** The text before `offset` on its line in `text` (what may open a bracket a value closes). */
+function lineBefore(offset, text) {
+  return typeof text === "string" ? text.slice(text.lastIndexOf("\n", offset - 1) + 1, offset) : "";
 }
 
 /** The assigned value from the ASSIGNED_VALUE groups, with the text between the separator and it. */
@@ -199,11 +224,12 @@ const SECRET_PATTERNS = [
     regex: new RegExp(String.raw`\b(?:api[_-]?key|secret|password|token)\b[ \t]*[:=]${ASSIGNED_VALUE}`, "gi"),
     replace: (match, ...groups) => {
       const { value, lead } = assigned(match, groups.slice(0, 3));
-      if (isReference(value)) return match;
+      const before = lineBefore(groups[3], groups[4]);
+      if (isReference(value, before)) return match;
       const head = /^["']/.test(value) ? null : referencePrefix(value);
       if (head) return `${lead}${head}${redactSecrets(value.slice(head.length))}`;
       // A redacted value takes its name with it, as this rule always did.
-      return `[REDACTED:generic-secret]${/^["']/.test(value) ? "" : codeTail(value)}`;
+      return `[REDACTED:generic-secret]${/^["']/.test(value) ? "" : codeTail(value, before)}`;
     }
   },
   {
@@ -211,7 +237,7 @@ const SECRET_PATTERNS = [
     regex: new RegExp(String.raw`\b${CREDENTIAL_NAME}["']?[ \t]*[:=]${ASSIGNED_VALUE}`, "gi"),
     replace: (match, ...groups) => {
       const { value, lead } = assigned(match, groups.slice(0, 3));
-      return `${lead}${replaceAssigned(value, "[REDACTED:secret-value]")}`;
+      return `${lead}${replaceAssigned(value, "[REDACTED:secret-value]", lineBefore(groups[3], groups[4]))}`;
     }
   }
 ];

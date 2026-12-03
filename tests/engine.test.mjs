@@ -554,6 +554,11 @@ const SECRETS = {
   "password with a slash and an equals sign": ["DB_PASSWORD=", join("abcd/efgh", "ijkl=")],
   "password with a colon and an equals sign": ["DB_PASSWORD=", join("ab:cd=", "efgh5678")],
   "password with command-like text": ["DB_PASSWORD=", join("!echo-", "2026")],
+  "password that ends with a bracket nothing opened": ["DB_PASSWORD=", join("tr", "ue)")],
+  "password with a single ampersand": ["DB_PASSWORD=", join("abcd&part=", "hunter2pass")],
+  "password with a single pipe": ["DB_PASSWORD=", join("prefix|role=", "reader")],
+  "password after a reference and a keyword-like word": ["password: $X;", join("return-hun", "ter2pass")],
+  "short password after &&": ["token=$SESSION_TOKEN&&password=", join("1", "23")],
   "key inside a path": ["/abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz/", join("Q2xhdWRlQ29kZQx7", "Pz9Rk2Lm5Nv8Tb3Yw6")]
 };
 
@@ -624,7 +629,10 @@ test("redaction keeps the references and code around a redacted value", async ()
     [`token=$SESSION_TOKEN&&password="${secret}"`, "token=$SESSION_TOKEN&&[REDACTED:generic-secret]"],
     [`TOKEN=ab;PASSWORD='${secret}'`, "[REDACTED:generic-secret];[REDACTED:generic-secret]"],
     ["const t={token:process.env.T};return t", "const t={token:process.env.T};return t"],
-    ["type Auth = {token:string};", "type Auth = {token:string};"]
+    ["type Auth = {token:string};", "type Auth = {token:string};"],
+    ["TOKEN=${TOKEN:-}", "TOKEN=${TOKEN:-}"],
+    ["export API_TOKEN=${API_TOKEN:-$FALLBACK_TOKEN}", "export API_TOKEN=${API_TOKEN:-$FALLBACK_TOKEN}"],
+    ["def f(password: str) -> bool:", "def f(password: str) -> bool:"]
   ];
   for (const [text, expected] of cases) {
     assert.equal(redactSecrets(text), expected);
@@ -635,6 +643,8 @@ test("redaction stays fast on long runs of name characters", async () => {
   const { redactSecrets } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/sanitize.mjs")).href);
   const started = Date.now();
   redactSecrets(`${"a-".repeat(100000)}\n${"x.".repeat(100000)}`);
+  redactSecrets(`password=${"(".repeat(50000)}x${")".repeat(50000)}`);
+  redactSecrets(`token=${"${".repeat(50000)}`);
   assert.ok(Date.now() - started < 2000, `redaction took ${Date.now() - started} ms`);
 });
 
