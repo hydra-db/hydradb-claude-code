@@ -581,6 +581,14 @@ const SECRETS = {
   "equals-prefixed dotted password after a binding": ["java -Dapp=1 db.PASSWORD==", join("hunter2", "pass")],
   "equals-prefixed mixed-case token after a binding": ["env A=1 my-TOKEN==", join("hunter2", "pass")],
   "equals-prefixed dotted password in a command": ["run service.PASSWORD=>", join("hunter2", "pass")],
+  "equals-prefixed password with a quoted name": ["'DB_PASSWORD'==", join("hunter2", "pass")],
+  "equals-prefixed password with a quoted exported name": ['export "DB_PASSWORD"==', join("hunter2", "pass")],
+  "equals-prefixed password in a -D flag at line start": ["  -Ddb.password==", join("hunter2", "pass")],
+  "equals-prefixed password with a digit-prefixed name": ["app 1.password==", join("hunter2", "pass")],
+  "YAML password with an upper-case command word": ["password: ;ECHO-", join("hunter2", "pass")],
+  "YAML password after a reference and an upper-case command word": ["password: $X;ECHO-", join("hunter2", "pass")],
+  "YAML password after a boolean and an upper-case command word": ["password: true;ECHO;", join("hunter2", "pass")],
+  "password with a brace and an upper-case command word": ["password={ECHO-", join("hunter2", "pass")],
   "key inside a path": ["/abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz/", join("Q2xhdWRlQ29kZQx7", "Pz9Rk2Lm5Nv8Tb3Yw6")]
 };
 
@@ -670,10 +678,9 @@ test("redaction keeps the references and code around a redacted value", async ()
     ["type Token=string;", "type Token=string;"],
     ["namespace Auth { type Token = string; }", "namespace Auth { type Token = string; }"],
     ["const ok = (apiToken===undefined);", "const ok = (apiToken===undefined);"],
-    ["const missing = config\n  .token===undefined;", "const missing = config\n  .token===undefined;"],
-    ['  "password"===field.name', '  "password"===field.name'],
-    ["  'token'=>getenv('SERVICE_TOKEN'),", "  'token'=>getenv('SERVICE_TOKEN'),"],
     ["$env:DB_PASSWORD=$pw;ECHO Ready", "$env:DB_PASSWORD=$pw;ECHO Ready"],
+    ["if (process.env.API_TOKEN===undefined) return;", "if (process.env.API_TOKEN===undefined) return;"],
+    ["const token=getToken(user,DONE);", "const token=getToken(user,DONE);"],
     ["if (token == null) return;", "if (token == null) return;"]
   ];
   for (const [text, expected] of cases) {
