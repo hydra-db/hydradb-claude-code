@@ -28,13 +28,9 @@ const YAML_KEY_LINE = String.raw`(?:"[^"\n]*"|'[^'\n]*'|[^\s"'#:][^\n:#"']*)[ \t
 // (JSON, code), or an indented bare value on the next line (YAML). A bare value on the next,
 // unindented line belongs to another setting (`DB_PASSWORD=` then `DB_HOST=...`), and an indented
 // line that starts with a YAML key (`password:` then `  algorithm: bcrypt`) is a nested setting.
-// `name:` or `name=`. An unspaced `==`, `===` or `=>` after a name assigns a value that starts
-// with `=` or `>` (`DB_PASSWORD==x`, `'DB_PASSWORD'==x`, `-Ddb.password==x`), except in clear code:
-// a name with lower-case letters right after `(`, `[`, `!`, `?`, `&&` or `||`
-// (`if (token===undefined)`, `items.map(token=>token.id)`, `(process.env.API_TOKEN===undefined)`).
-// Other compact comparisons are redacted (fail closed). A spaced `==`, `===` or `=>` is code. The
-// look-behind reads at most 130 characters.
-const SEPARATOR = String.raw`(?:[ \t]*:|[ \t]+=(?![=>])|=(?![=>])|=(?<!(?:[(\[!?]|&&|\|\|)[ \t]*(?=[\w$.]{0,128}[a-z])[\w$.]{1,128}=))`;
+// `name:` or `name=`. A `==`, `===` or `=>` right after a name is not a separator here; the
+// "compact-operator" rule below handles it first.
+const SEPARATOR = String.raw`(?:[ \t]*:|=(?![=>])|[ \t]+=(?![=>]))`;
 const ASSIGNED_VALUE = String.raw`(?:[ \t]*(${QUOTED_VALUE}|${BARE_VALUE})|[ \t]*\r?\n[ \t]*(?!${YAML_KEY_LINE})(${QUOTED_VALUE})|[ \t]*\r?\n[ \t]+(?!${YAML_KEY_LINE})(${BARE_VALUE}))`;
 
 // Values that only show where a secret is or what it looks like stay readable, quoted or not:
@@ -100,6 +96,8 @@ function isReference(value, outside = NO_BRACKETS, annotation = false) {
     return /^[a-z]{1,3}$/.test(inner);
   }
   if (PLACEHOLDER_VALUE.test(inner)) return true;
+  // A YAML value (`password: f(x)` alone on its line) is text, not code, so a call is a literal.
+  if (annotation === "yaml" && inner.includes("(")) return false;
   // Code around the value never takes all of it: a value that is only punctuation is a literal.
   if (inner === "") return false;
   if (annotation) {
@@ -225,6 +223,19 @@ function replaceAssigned(value, marker, outside = NO_BRACKETS, annotation = fals
   return `${quote}${marker}${quote}${quote ? "" : codeTail(value, outside)}`;
 }
 
+/**
+ * How the separator reads: false after `=`, true after `:` (an annotation or a key), or "yaml"
+ * for a YAML-style `name: value` that is alone on its line (after indentation or `- `, followed
+ * only by spaces, a `#` comment or the line end).
+ */
+function valueKind(match, lead, offset, text) {
+  if (!isAnnotation(lead, offset, text)) return false;
+  if (!/:\s*$/.test(lead) || typeof text !== "string") return true;
+  const end = offset + match.length;
+  const alone = /^[ \t]*(?:-[ \t]+)?["']?$/.test(lineText(offset, text)) && /^[ \t]*(?:#|\r?\n|$)/.test(text.slice(end, end + 200));
+  return alone ? "yaml" : true;
+}
+
 /** Whether the text before a value ends with `:` (an annotation or a key), not `=`. */
 function isAnnotation(lead, offset, text) {
   if (/:\s*$/.test(lead)) return true;
@@ -300,12 +311,22 @@ const SECRET_PATTERNS = [
     keep: 1
   },
   {
+    // `name==x`, `name===x` or `name=>x` right after a credential name: a dotenv value that starts
+    // with `=` or `>` (`DB_PASSWORD==x`), or a compact comparison or arrow. The text cannot tell
+    // them apart, so the rest of the line is redacted (fail closed), unless the other side is
+    // `undefined`, `null`, `true`, `false` or the same name (`token=>token.id`). One pass, no
+    // rescan: the match ends at the line end.
+    label: "secret-value",
+    regex: new RegExp(String.raw`(\b(${CREDENTIAL_NAME})["']?(?:===|==(?!=)|=>))(?!(?:undefined|null|true|false)\b|\2\b)[^\n]+`, "g"),
+    keep: 1
+  },
+  {
     label: "generic-secret",
     regex: new RegExp(String.raw`\b${anyCase("(?:api[_-]?key|secret|password|token)")}\b${SEPARATOR}${ASSIGNED_VALUE}`, "gm"),
     replace: (match, ...groups) => {
       const { value, lead } = assigned(match, groups.slice(0, 3));
       const outside = /^["']/.test(value) ? NO_BRACKETS : bracketsBefore(groups[3], groups[4]);
-      if (isReference(value, outside, isAnnotation(lead, groups[3], groups[4]))) return match;
+      if (isReference(value, outside, valueKind(match, lead, groups[3], groups[4]))) return match;
       const head = /^["']/.test(value) ? null : referencePrefix(value);
       if (head) return `${lead}${head}${redactSecrets(value.slice(head.length))}`;
       // A redacted value takes its name with it, as this rule always did.
@@ -318,7 +339,7 @@ const SECRET_PATTERNS = [
     replace: (match, ...groups) => {
       const { value, lead } = assigned(match, groups.slice(0, 3));
       const outside = /^["']/.test(value) ? NO_BRACKETS : bracketsBefore(groups[3], groups[4]);
-      return `${lead}${replaceAssigned(value, "[REDACTED:secret-value]", outside, isAnnotation(lead, groups[3], groups[4]))}`;
+      return `${lead}${replaceAssigned(value, "[REDACTED:secret-value]", outside, valueKind(match, lead, groups[3], groups[4]))}`;
     }
   }
 ];
