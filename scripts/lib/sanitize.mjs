@@ -17,7 +17,7 @@ const CREDENTIAL_NAME = `[A-Za-z0-9_.-]{0,64}${anyCase("(?:secret|token|passw(?:
 // A shell expansion `${NAME:-default}` is one unit. A bare word of any length counts; short
 // words that are not secrets (`true`, `no`, `str`) are references below.
 const QUOTED_VALUE = String.raw`"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'`;
-const NEXT_STATEMENT = String.raw`\[REDACTED:|(?:(?<=[;,{(])|(?<=&&)|(?<=\|\|))(?:[A-Za-z_][\w.-]{0,64}[ \t]*[:=]|(?:export|unset|set|then|fi|do|done|echo|cd)\b)|(?<=[&|])[A-Za-z_][\w.-]{0,64}[ \t]*=[ \t]*["']`;
+const NEXT_STATEMENT = String.raw`\[REDACTED:|(?:(?<=[;,{(])|(?<=&&)|(?<=\|\|))(?:[A-Za-z_][\w.-]{0,64}[ \t]*[:=]|${anyCase("(?:export|unset|set|then|fi|do|done|echo|cd)")}\b)|(?<=[&|])[A-Za-z_][\w.-]{0,64}[ \t]*=[ \t]*["']`;
 const BARE_UNIT = String.raw`(?:\$\{[^}\s"']{0,128}\}|(?!${NEXT_STATEMENT})[^\s"'])`;
 const BARE_VALUE = String.raw`${BARE_UNIT}+`;
 // A line that starts with a YAML key: a quoted key (`"token": ...`) or a bare one- or multi-word
@@ -29,11 +29,12 @@ const YAML_KEY_LINE = String.raw`(?:"[^"\n]*"|'[^'\n]*'|[^\s"'#:][^\n:#"']*)[ \t
 // unindented line belongs to another setting (`DB_PASSWORD=` then `DB_HOST=...`), and an indented
 // line that starts with a YAML key (`password:` then `  algorithm: bcrypt`) is a nested setting.
 // `name:` or `name=`. `==`, `===` and `=>` are a comparison or an arrow (`token===undefined`,
-// `token=>token.id`), and the scan goes on past them. Two forms still assign a value that starts
-// with `=` or `>`, so they fail closed: a name with no lower-case letters (`DB_PASSWORD==x`,
-// `export A=1 API_TOKEN==x`) and a name at the start of its line (`db_password==x`). The name
-// checks look back at most 130 characters.
-const SEPARATOR = String.raw`(?:[ \t]*:|=(?![=>])|[ \t]+=(?![=>])|(?<=(?<![\w.-])[A-Z0-9_.-]{1,128}["']?)=|(?<=^[ \t]*(?:export[ \t]+)?["']?[\w.-]{1,128}["']?)=)`;
+// `token=>token.id`, `"token"=>x`, `.token===y`), and the scan goes on past them. Two forms still
+// assign a value that starts with `=` or `>`, so they fail closed: a name whose last part (after
+// `.` or `-`) has no lower-case letters (`DB_PASSWORD==x`, `db.PASSWORD==x`,
+// `export A=1 API_TOKEN==x`), and a bare name that starts its line (`db_password==x`). The name
+// checks look back at most 129 characters.
+const SEPARATOR = String.raw`(?:[ \t]*:|=(?![=>])|[ \t]+=(?![=>])|(?<=(?<![A-Za-z0-9_])[A-Z0-9_]{1,128})=|(?<=^[ \t]*(?:export[ \t]+)?["']?[A-Za-z_][\w.-]{0,127})=)`;
 const ASSIGNED_VALUE = String.raw`(?:[ \t]*(${QUOTED_VALUE}|${BARE_VALUE})|[ \t]*\r?\n[ \t]*(?!${YAML_KEY_LINE})(${QUOTED_VALUE})|[ \t]*\r?\n[ \t]+(?!${YAML_KEY_LINE})(${BARE_VALUE}))`;
 
 // Values that only show where a secret is or what it looks like stay readable, quoted or not:

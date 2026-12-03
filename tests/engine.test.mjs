@@ -578,6 +578,9 @@ const SECRETS = {
   "JSON password shaped like a command substitution": ['{"db_password": "$(', join("hunter2", "pass"), ')"}'],
   "quoted password after a compact arrow": ['items.map(token=>password="', join("hunter2", "pass"), '")'],
   "equals-prefixed lower-case password at line start": ["db_password==", join("hunter2", "pass")],
+  "equals-prefixed dotted password after a binding": ["java -Dapp=1 db.PASSWORD==", join("hunter2", "pass")],
+  "equals-prefixed mixed-case token after a binding": ["env A=1 my-TOKEN==", join("hunter2", "pass")],
+  "equals-prefixed dotted password in a command": ["run service.PASSWORD=>", join("hunter2", "pass")],
   "key inside a path": ["/abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz/", join("Q2xhdWRlQ29kZQx7", "Pz9Rk2Lm5Nv8Tb3Yw6")]
 };
 
@@ -667,6 +670,10 @@ test("redaction keeps the references and code around a redacted value", async ()
     ["type Token=string;", "type Token=string;"],
     ["namespace Auth { type Token = string; }", "namespace Auth { type Token = string; }"],
     ["const ok = (apiToken===undefined);", "const ok = (apiToken===undefined);"],
+    ["const missing = config\n  .token===undefined;", "const missing = config\n  .token===undefined;"],
+    ['  "password"===field.name', '  "password"===field.name'],
+    ["  'token'=>getenv('SERVICE_TOKEN'),", "  'token'=>getenv('SERVICE_TOKEN'),"],
+    ["$env:DB_PASSWORD=$pw;ECHO Ready", "$env:DB_PASSWORD=$pw;ECHO Ready"],
     ["if (token == null) return;", "if (token == null) return;"]
   ];
   for (const [text, expected] of cases) {
