@@ -165,11 +165,12 @@ const LEADING_LOOKUP = new RegExp(
     ].join("|") +
     ")$"
 );
-// What may follow such a lookup: closing brackets and separators, then nothing or the start of
-// more code (a statement keyword that ends the value or a `;` after it, a call, a member, an
-// opening bracket), as in `process.env.T});connect({`, `process.env.T;return;` or `...};if`.
+// What may follow such a lookup, up to the end of the value: closing brackets and separators,
+// then nothing, a statement keyword (optionally with `;`), or the name and opening bracket of the
+// next call (`process.env.T});connect({`, `process.env.T;return;`, `...};if`). Anything more
+// could be the rest of a literal, so the whole value is redacted then.
 const CODE_AFTER_LOOKUP =
-  /^[)}\];,]+(?:$|(?:return|break|continue|throw|yield|await|const|let|var|else|if)(?:;|$)|[A-Za-z_$][\w$.]*[({.[]|[({[])/;
+  /^[)}\];,]+(?:(?:return|break|continue|throw|yield|await|const|let|var|else|if);?|[A-Za-z_$][\w$.]*[({[]+|[({[]+)?$/;
 
 /**
  * The longest start of `value` that is a lookup followed by code, or null. Only the first 200

@@ -565,6 +565,8 @@ const SECRETS = {
   "password that starts with an equals sign": ["DB_PASSWORD==", join("hunter2", "pass")],
   "password that looks like a type and brackets": ["DB_PASSWORD=", join("str", "):")],
   "password that looks like a type": ["DB_PASSWORD=", join("str", "ing")],
+  "password after a reference and a keyword": ["password: $X;return;", join("hunter2", "pass")],
+  "password after a reference and a call-like word": ["password: $X;a(", join("hunter2", "pass")],
   "key inside a path": ["/abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz/", join("Q2xhdWRlQ29kZQx7", "Pz9Rk2Lm5Nv8Tb3Yw6")]
 };
 
