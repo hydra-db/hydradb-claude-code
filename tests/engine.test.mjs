@@ -627,7 +627,15 @@ const SECRETS = {
   "password inside a quoted placeholder-led value": ['token: "xxxx, password=', join("hunter2", "pass"), '"'],
   "password after a your- placeholder in one word": ["token: your-key;password=", join("hunter2", "pass")],
   "deeply indented YAML passphrase": [`${" ".repeat(80)}password: true `, join("hunter2", "pass")],
-  "deeply indented YAML list passphrase": [`${"\t".repeat(70)}- password: true `, join("hunter2", "pass")]
+  "deeply indented YAML list passphrase": [`${"\t".repeat(70)}- password: true `, join("hunter2", "pass")],
+  "password in a command substitution YAML value": ["password: $(printf password=", join("hunter2", "pass"), ")"],
+  "password at the end of a command substitution": ["password: $(printf %s ", join("hunter2", "pass"), "=)"],
+  "password in a command substitution with env": ["password: $(env PASSWORD=", join("hunter2", "pass"), " get_token)"],
+  "password in a command substitution with no spaces": ["token: $(printf${IFS}password=", join("hunter2", "pass"), ")"],
+  "password in an angle-bracket YAML value": ["token: <password: ", join("hunter2", "pass"), ">"],
+  "password in an angle-bracket value with no spaces": ["token: <password:", join("hunter2", "pass"), ">"],
+  "password after a redaction-like word": ["token: [REDACTED], password: ", join("hunter2", "pass")],
+  "quoted password after a quoted placeholder with an assignment": ['token: "<x> password=', join("hunter2", "pass"), '"']
 };
 
 test("redaction removes every common secret shape before text leaves the machine", async () => {
@@ -686,7 +694,9 @@ test("redaction keeps ordinary coding text", async () => {
     'api_key: "your api key"',
     "TOKEN=<your-token>",
     `${" ".repeat(80)}token: true`,
-    `${" ".repeat(80)}password: \${DB_PASSWORD}`
+    `${" ".repeat(80)}password: \${DB_PASSWORD}`,
+    "api_key: your api key here",
+    "password: [REDACTED]"
   ];
   for (const text of ordinary) {
     assert.equal(redactSecrets(text), text);
@@ -752,6 +762,8 @@ test("redaction stays fast on long runs of name characters", async () => {
   redactSecrets(`${" ".repeat(64000)}password: true x`);
   redactSecrets(`${" ".repeat(2000)}a.b.c.d.e.f.g.h.token: x\n`.repeat(200));
   redactSecrets(`${" ".repeat(64000)}${"token:".repeat(10000)}`);
+  for (const sep of ["-", "_", " "]) redactSecrets(`password: your${sep}${`a${sep}`.repeat(5000)}!`);
+  redactSecrets(`password: your-${"a-".repeat(40)}!`);
   assert.ok(Date.now() - started < 2000, `redaction took ${Date.now() - started} ms`);
 });
 

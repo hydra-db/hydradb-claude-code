@@ -74,8 +74,9 @@ const ASSIGNED_VALUE = String.raw`(?:${YAML_KEY_BEFORE}[ \t]*((?:${BARE_UNIT})(?
 // A placeholder must be the whole value. A placeholder word (xxxx, ***, ...) is one word, and
 // `your` takes only plain words after it (`your api key here`); a quote, `=` or `:` after the
 // placeholder (`xxxx, password: "..."`, `xxxx"password=..."`) is more text, so the value is a
-// literal.
-const PLACEHOLDER_WORDS = String.raw`(?:your(?:[-_ ][A-Za-z0-9_-]+)+|(?:x{4}|\*{3}|\.{3})[^\s"'=:]*)$`;
+// literal. The words and the spaces between them use disjoint characters, so a rejected value
+// is scanned in linear time.
+const PLACEHOLDER_WORDS = String.raw`(?:your[-_ ][A-Za-z0-9_-]*(?: [A-Za-z0-9_-]+)*|(?:x{4}|\*{3}|\.{3})[^\s"'=:]*)$`;
 // A shell expansion counts only with no default or a default that is itself a variable or an
 // argument (`${TOKEN}`, `${1}`, `${!NAME}`, `${TOKEN:-}`, `${TOKEN:-$FALLBACK}`, `${TOKEN:-$1}`);
 // `${TOKEN:-hunter2}` holds a literal.
@@ -83,14 +84,19 @@ const PLACEHOLDER_WORDS = String.raw`(?:your(?:[-_ ][A-Za-z0-9_-]+)+|(?:x{4}|\*{
 // `$123` as `$1` followed by the literal `23`).
 const SHELL_EXPANSION = String.raw`\$\{!?(?:[A-Za-z_]\w*|\d+)(?::?[-=?+](?:\$(?:[A-Za-z_]\w*|\{(?:[A-Za-z_]\w*|\d+)\}|\d))?)?\}`;
 const NAMED_EXPANSION = String.raw`\$\{[A-Za-z_]\w*(?::?[-=?+](?:\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\}))?)?\}`;
+// A placeholder that holds `=` or `:` (`$(printf password=...)`, `<password: ...>`) can hide a
+// literal assignment, so it counts only when it is a whole shell expansion (`${TOKEN:-}`) or a
+// whole redaction marker.
+const ASSIGNING_PLACEHOLDER = new RegExp(String.raw`^(?:${SHELL_EXPANSION}|\[REDACTED:[a-z-]+\])$`);
+const isPlaceholder = (inner, pattern) => pattern.test(inner) && (!/[=:]/.test(inner) || ASSIGNING_PLACEHOLDER.test(inner));
 const PLACEHOLDER_VALUE = new RegExp(
-  String.raw`^(?:$|\[REDACTED|${SHELL_EXPANSION}$|\$\([^)]*\)$|<[^>]*>$|\{\{[^}]*\}\}$|%[A-Za-z_]\w*%$|${PLACEHOLDER_WORDS})`,
+  String.raw`^(?:$|\[REDACTED(?::[a-z-]+)?\]$|${SHELL_EXPANSION}$|\$\([^)]*\)$|<[^>]*>$|\{\{[^}]*\}\}$|%[A-Za-z_]\w*%$|${PLACEHOLDER_WORDS})`,
   "i"
 );
 // Inside quotes only plain placeholders count. A single-quoted `${...}` is literal text in a
 // shell, and a JSON string is always literal; a double-quoted `${NAME}` is kept as a reference,
 // but not `${1}` or `${!NAME}`, which are as likely to be a literal there.
-const QUOTED_PLACEHOLDER = new RegExp(String.raw`^(?:$|\[REDACTED|<[^>]*>$|\{\{[^}]*\}\}$|%[A-Za-z_]\w*%$|${PLACEHOLDER_WORDS})`, "i");
+const QUOTED_PLACEHOLDER = new RegExp(String.raw`^(?:$|\[REDACTED(?::[a-z-]+)?\]$|<[^>]*>$|\{\{[^}]*\}\}$|%[A-Za-z_]\w*%$|${PLACEHOLDER_WORDS})`, "i");
 // A command substitution is not kept: its command can hold the literal (`"$(printf <literal>)"`),
 // and in JSON the same text is a literal.
 const DOUBLE_QUOTED_REFERENCE = new RegExp(String.raw`^${NAMED_EXPANSION}$`);
@@ -131,12 +137,15 @@ function isReference(value, outside = NO_BRACKETS, annotation = false) {
   const quoted = /^["']/.test(value);
   const inner = (quoted ? value.slice(1, -1) : value.slice(0, value.length - codeTail(value, outside).length)).trim();
   if (quoted) {
-    if (QUOTED_PLACEHOLDER.test(inner)) return true;
+    if (isPlaceholder(inner, QUOTED_PLACEHOLDER)) return true;
     if (value[0] === '"' && DOUBLE_QUOTED_REFERENCE.test(inner)) return true;
     // A quoted word of 1 to 3 lowercase letters is a code literal (`const token = "if"`).
     return /^[a-z]{1,3}$/.test(inner);
   }
-  if (PLACEHOLDER_VALUE.test(inner)) return true;
+  // A multi-word value with another assignment in it (`xxxx, password="..."`) is never only a
+  // placeholder or a reference.
+  if (/\s/.test(inner) && /[=:]/.test(inner)) return false;
+  if (isPlaceholder(inner, PLACEHOLDER_VALUE)) return true;
   // A YAML value (`password: f(x)` alone on its line) is text, not code, so a call is a literal.
   if (annotation === "yaml" && inner.includes("(")) return false;
   // Code around the value never takes all of it: a value that is only punctuation is a literal.
