@@ -204,7 +204,6 @@ Add `hydra-ignore` (or your custom `ignoreMarker`) to:
 │   └── security.md        # Security and reliability notes
 ├── hooks/                 # Claude Code lifecycle hooks
 │   └── hooks.json
-├── hydradb-api-info/      # HydraDB API reference docs
 ├── scripts/               # Plugin runtime scripts
 │   ├── bootstrap.sh       # Zero-to-running setup script
 │   ├── run-plugin.sh      # Hook runner (finds node, invokes plugin.mjs)
@@ -261,6 +260,7 @@ Please keep changes focused and include relevant context in your PR description.
 ## Further Reading
 
 - [HydraDB Documentation](https://docs.hydradb.com/)
+- [HydraDB API reference (v2)](https://docs.hydradb.com/api-reference/v2)
 - [Plugin Usage Guide](docs/usage.md)
 - [Security & Reliability Notes](docs/security.md)
 
