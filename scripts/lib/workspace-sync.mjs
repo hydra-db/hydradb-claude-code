@@ -325,7 +325,12 @@ async function candidateSummary(filePath, projectRoot, config) {
     return { eligible: false, relPath, reason: "empty-after-redaction" };
   }
 
-  const digest = crypto.createHash("sha256").update(content).digest("hex");
+  // A file that redaction changes is tracked by the digest of its uploaded text. When redaction
+  // gets a new pattern, that text changes, so the file is uploaded again and the stored copy does
+  // not keep a secret the older rules missed. A file with nothing to redact keeps the digest of
+  // its content, so an upgrade does not upload every file again.
+  const digested = redactedContent === content.trim() ? content : redactedContent;
+  const digest = crypto.createHash("sha256").update(digested).digest("hex");
   return {
     eligible: true,
     filePath,
@@ -486,6 +491,15 @@ export async function syncWorkspace({
         continue;
       }
 
+      // A full batch defers the other changed files to the next sync. They were still checked
+      // above, so the deletion pass below removes a file that is gone or no longer eligible and
+      // keeps one that is only deferred.
+      if (staged.length >= config.maxFilesPerSync) {
+        summary.skipped += 1;
+        summary.skippedFiles.push({ path: details.relPath, reason: "deferred" });
+        continue;
+      }
+
       const chunkCount = splitIntoChunks(details.content, config.maxMemoryCharsPerChunk).length;
       const target = chooseIngestionTarget(config, chunkCount);
 
@@ -503,10 +517,6 @@ export async function syncWorkspace({
       });
     } catch (error) {
       summary.errors.push(`${filePath}: ${error.message}`);
-    }
-
-    if (staged.length >= config.maxFilesPerSync) {
-      break;
     }
   }
 

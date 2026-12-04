@@ -9,7 +9,7 @@ This guide covers the day-to-day setup and operating modes for the HydraDB Claud
 After the repo is public, install it in Claude Code with:
 
 ```text
-/plugin marketplace add usecortex/hydradb-claude-code
+/plugin marketplace add hydra-db/hydradb-claude-code
 /plugin install hydradb@hydradb
 ```
 
@@ -30,8 +30,9 @@ At minimum, provide:
 
 ```bash
 export HYDRADB_API_KEY="..."
-export HYDRADB_TENANT_ID="tenant_123"
-export HYDRADB_SUB_TENANT_ID=""
+export HYDRADB_DATABASE="your-database"
+# Optional. When it is not set, the plugin uses the database's default collection.
+export HYDRADB_COLLECTION="your-collection"
 ```
 
 Then add a workspace config if you want repo-specific behavior:
@@ -57,7 +58,7 @@ The plugin reads config from:
 6. `.hydradb-plugin.local.json`
 7. environment variable overrides
 
-`subTenantId` is required explicitly. If you want HydraDB to use its default sub-tenant, set `subTenantId` to `""` instead of leaving it out.
+`subTenantId` (the collection) is optional. When it is not set, the plugin uses the database's default collection.
 
 ## 2. Pick your automation level
 

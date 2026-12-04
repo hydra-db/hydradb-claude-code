@@ -63,6 +63,26 @@ function describeCauses(error) {
   return parts.join(": ");
 }
 
+// Error codes that mean no connection to the API could be opened at all: refused, no DNS
+// answer, no route, or a connect that timed out. The cause chain carries them.
+const UNREACHABLE_CODES = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "ENETUNREACH",
+  "EHOSTUNREACH",
+  "UND_ERR_CONNECT_TIMEOUT"
+]);
+
+function isUnreachable(error) {
+  for (let cause = error; cause instanceof Error; cause = cause.cause) {
+    if (UNREACHABLE_CODES.has(cause.code)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function translateError(error, label, timeoutMs) {
   if (error instanceof HydraWrapperError) {
     return error;
@@ -262,14 +282,26 @@ export function createHydraWrapper({
     return { timeoutInSeconds: Math.max(1, Math.ceil(timeoutMs / 1000)), maxRetries: MAX_RETRIES };
   }
 
+  // Set by the first call that could not connect. A hook runs several calls (recall reads memory
+  // and knowledge, a sync sends batch after batch); once the API is unreachable, the rest fail at
+  // once with the same reason instead of each waiting for its own connect timeout.
+  let unreachable = null;
+
   async function call(label, timeoutMs, invoke) {
     if (constructionError) {
       throw translateError(constructionError, label, timeoutMs);
     }
+    if (unreachable) {
+      throw new HydraWrapperError(`${label} skipped: ${unreachable}`);
+    }
     try {
       return await invoke();
     } catch (error) {
-      throw translateError(error, label, timeoutMs);
+      const translated = translateError(error, label, timeoutMs);
+      if (isUnreachable(error)) {
+        unreachable = translated.message;
+      }
+      throw translated;
     }
   }
 

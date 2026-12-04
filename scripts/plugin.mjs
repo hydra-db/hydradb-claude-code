@@ -14,7 +14,15 @@ import {
   HydraClient
 } from "./lib/hydra-client.mjs";
 import { redactSecrets, wasRedacted } from "./lib/sanitize.mjs";
-import { readState, writeState } from "./lib/state.mjs";
+import {
+  addPendingSyncPaths,
+  LockBusyError,
+  readState,
+  selectSession,
+  takePendingSyncPaths,
+  withWorkspaceSyncLock,
+  writeState
+} from "./lib/state.mjs";
 import { extractPathsFromToolInput, syncWorkspace } from "./lib/workspace-sync.mjs";
 
 async function pathExists(filePath) {
@@ -388,7 +396,7 @@ async function handleSessionStart() {
   if (!configResult.configured) {
     lines.push("HydraDB plugin is installed but not configured.");
     lines.push(
-      `Set HYDRADB_API_KEY and HYDRADB_TENANT_ID, or add one of ${PROJECT_CONFIG_FILES.join(
+      `Set HYDRADB_API_KEY and HYDRADB_DATABASE, or add one of ${PROJECT_CONFIG_FILES.join(
         ", "
       )} to the workspace.`
     );
@@ -418,23 +426,86 @@ async function handleSessionStart() {
   emitHookContext("SessionStart", additionalContext);
 }
 
+// One workspace sync from the state the previous sync recorded. Call it only while holding the
+// workspace-sync lock: overlapping syncs (session start, file edits, a manual ingest) could
+// otherwise upload an older version of a file last, or delete chunks another sync just uploaded.
+async function syncFromState(runtime, options = {}) {
+  const state = await readState(runtime.dataDir);
+  const summary = await syncWorkspace({
+    client: runtime.client,
+    config: runtime.configResult.config,
+    projectRoot: runtime.configResult.projectRoot,
+    workspaceName: runtime.configResult.workspaceName,
+    state,
+    ...options
+  });
+  await writeState(runtime.dataDir, state, { removedFilePaths: removedPaths(summary) });
+  return summary;
+}
+
+// Sync the files of this project edited while another sync held its lock. The lock holder does
+// this before it lets go, so an edit is never left out. Paths go back on the queue when their
+// sync fails, or when the batch limit defers them; deferred paths are synced in the next batch.
+async function syncPendingEdits(runtime, summary) {
+  const { dataDir, configResult } = runtime;
+  for (;;) {
+    const queued = await takePendingSyncPaths(dataDir, configResult.projectRoot);
+    if (!queued.length) {
+      return summary;
+    }
+    // A file deleted or renamed since it was queued has nothing to upload; the next full sync
+    // reconciles it. Keeping it would fail every later drain.
+    const paths = (await Promise.all(queued.map(async (file) => ((await pathExists(file)) ? file : null)))).filter(Boolean);
+    if (!paths.length) {
+      continue;
+    }
+    let edits;
+    try {
+      edits = await syncFromState(runtime, { candidatePaths: paths });
+    } catch (error) {
+      await addPendingSyncPaths(dataDir, configResult.projectRoot, paths);
+      throw error;
+    }
+    summary.errors.push(...edits.errors);
+    if (edits.errors.length) {
+      // Keep them for the next sync rather than retrying in a loop against a failing API.
+      await addPendingSyncPaths(dataDir, configResult.projectRoot, paths);
+      return summary;
+    }
+    const deferred = edits.skippedFiles
+      .filter((entry) => entry.reason === "deferred")
+      .map((entry) => path.join(configResult.projectRoot, entry.path));
+    if (deferred.length) {
+      await addPendingSyncPaths(dataDir, configResult.projectRoot, deferred);
+    }
+  }
+}
+
+async function syncWorkspaceLocked(runtime, options = {}, lockOptions = {}) {
+  return withWorkspaceSyncLock(
+    runtime.dataDir,
+    async () => syncPendingEdits(runtime, await syncFromState(runtime, options)),
+    lockOptions
+  );
+}
+
+// A hook does not wait long behind another sync: the holder takes queued edits before it lets go.
+const HOOK_SYNC_WAIT_MS = 2000;
+
 async function handleSessionSyncHook() {
   const runtime = await getRuntime();
-  const { client, configResult, state, dataDir } = runtime;
+  const { client, configResult } = runtime;
 
   if (!client || !configResult.config.autoIngest) {
     return;
   }
 
-  const syncSummary = await syncWorkspace({
-    client,
-    config: configResult.config,
-    projectRoot: configResult.projectRoot,
-    workspaceName: configResult.workspaceName,
-    state
-  });
-  await writeState(dataDir, state, { removedFilePaths: removedPaths(syncSummary) });
-  assertSyncComplete(syncSummary);
+  try {
+    assertSyncComplete(await syncWorkspaceLocked(runtime, {}, { waitMs: HOOK_SYNC_WAIT_MS }));
+  } catch (error) {
+    // Another sync is running; the next session start syncs the workspace again.
+    if (!(error instanceof LockBusyError)) throw error;
+  }
 }
 
 async function handleUserPromptSubmit() {
@@ -463,7 +534,7 @@ async function handleUserPromptSubmit() {
   session.pendingPrompt = skipCapture ? "" : prompt;
   session.pendingPromptUpdatedAt = now;
   session.updatedAt = now;
-  state.lastSessionId = input.session_id || "unknown";
+  selectSession(state, input.session_id || "unknown");
   await writeState(dataDir, state);
 
   if (isSlashCommand) {
@@ -569,18 +640,21 @@ async function handleStop() {
   const sessionId = input.session_id || "unknown";
   const session = currentSessionState(state, sessionId);
   const userPrompt = typeof session.pendingPrompt === "string" ? session.pendingPrompt.trim() : "";
-  const assistantText = redactSecrets(extractVisibleText(input.last_assistant_message)).trim();
+  const rawAssistantText = extractVisibleText(input.last_assistant_message);
+  const assistantText = redactSecrets(rawAssistantText).trim();
   const now = new Date().toISOString();
+  // The marker is looked for in the reply before redaction: redaction can remove it (for example
+  // from `API_TOKEN=hydra-ignore-...`), and the turn must still be skipped.
   const hasIgnoreMarker = Boolean(
     configResult.config.ignoreMarker &&
       (userPrompt.includes(configResult.config.ignoreMarker) ||
-        assistantText.includes(configResult.config.ignoreMarker))
+        rawAssistantText.includes(configResult.config.ignoreMarker))
   );
 
   session.pendingPrompt = "";
   session.pendingPromptUpdatedAt = now;
   session.updatedAt = now;
-  state.lastSessionId = sessionId;
+  selectSession(state, sessionId);
 
   if (!userPrompt || !assistantText) {
     await writeState(dataDir, state);
@@ -646,7 +720,7 @@ async function handleStop() {
 async function handlePostToolUse() {
   const input = await readStdinJson();
   const runtime = await getRuntime();
-  const { client, configResult, state, dataDir } = runtime;
+  const { client, configResult } = runtime;
 
   if (!client || !configResult.config.autoIngest) {
     return;
@@ -657,17 +731,19 @@ async function handlePostToolUse() {
     return;
   }
 
-  const syncSummary = await syncWorkspace({
-    client,
-    config: configResult.config,
-    projectRoot: configResult.projectRoot,
-    workspaceName: configResult.workspaceName,
-    state,
-    candidatePaths: paths
-  });
-
-  await writeState(dataDir, state);
-  assertSyncComplete(syncSummary);
+  // Queue the edit first. If another sync holds the lock, it syncs the queued edit before it
+  // lets go; otherwise this hook syncs it.
+  await addPendingSyncPaths(runtime.dataDir, configResult.projectRoot, paths);
+  try {
+    const summary = await withWorkspaceSyncLock(
+      runtime.dataDir,
+      async () => syncPendingEdits(runtime, { errors: [] }),
+      { waitMs: HOOK_SYNC_WAIT_MS }
+    );
+    assertSyncComplete(summary);
+  } catch (error) {
+    if (!(error instanceof LockBusyError)) throw error;
+  }
 }
 
 function usage() {
@@ -941,15 +1017,7 @@ async function handleSyncWorkspace(args) {
     throw new Error("HydraDB is not configured");
   }
 
-  const summary = await syncWorkspace({
-    client: runtime.client,
-    config: runtime.configResult.config,
-    projectRoot: runtime.configResult.projectRoot,
-    workspaceName: runtime.configResult.workspaceName,
-    state: runtime.state,
-    force
-  });
-  await writeState(runtime.dataDir, runtime.state, { removedFilePaths: removedPaths(summary) });
+  const summary = await syncWorkspaceLocked(runtime, { force });
 
   if (jsonMode) {
     emitJson(summary);
@@ -1072,7 +1140,20 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  process.stderr.write(`${redactSecrets(error.message)}\n`);
-  process.exitCode = 1;
-});
+// Exit once the command is done and its output is written. Waiting for the event loop to empty
+// is not enough: the vendored SDK clears its request timer only when fetch resolves, so a refused
+// or unresolvable connection left the timer armed and every hook alive for the full request
+// timeout.
+function exitWhenFlushed() {
+  const flushed = [process.stdout, process.stderr].map(
+    (stream) => new Promise((resolve) => stream.write("", () => resolve()))
+  );
+  Promise.all(flushed).then(() => process.exit());
+}
+
+main()
+  .catch((error) => {
+    process.stderr.write(`${redactSecrets(error.message)}\n`);
+    process.exitCode = 1;
+  })
+  .finally(exitWhenFlushed);
