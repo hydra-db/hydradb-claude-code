@@ -189,7 +189,10 @@ async function seedEverything(database) {
     ids.knowledge = Object.fromEntries(knowledge.filter((item) => knowledgeTitles.includes(item.title)).map((item) => [item.title, item.id]));
     const seenMemoryTitles = new Set(memories.map((item) => item.title));
     return ids.notes.length === 4 && ids.session && ids.turn && ids.memoryDoc && memoryTitles.every((title) => seenMemoryTitles.has(title)) && Object.keys(ids.knowledge).length === 4;
-  }, { timeoutMs: 90000 }).catch(() => {});
+  }, { timeoutMs: 90000 }).catch((error) => {
+    // No listing ever answered: report the API error, not a missing id list.
+    if (!ids.notes) throw error;
+  });
 
   const all = [...ids.notes, ids.session, ids.turn, ids.memoryDoc, ...Object.values(ids.knowledge)].filter(Boolean);
   ids.statuses = all.length === 0 ? {} : await poll("every seeded source to finish indexing", async () => {
