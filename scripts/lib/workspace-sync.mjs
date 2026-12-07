@@ -284,7 +284,11 @@ export function extractPathsFromToolInput(toolInput, cwd) {
 
 async function candidateSummary(filePath, projectRoot, config) {
   const stats = await fs.stat(filePath);
-  const relPath = toPosix(path.relative(projectRoot, filePath));
+  // Compare resolved paths. A project reached through a symlink (macOS /var -> /private/var)
+  // reports the link path for an edit but the resolved path for the root (#29).
+  const realFile = await fs.realpath(filePath);
+  const realRoot = await fs.realpath(projectRoot);
+  const relPath = toPosix(path.relative(realRoot, realFile));
 
   if (!relPath || relPath.startsWith("../")) {
     return { eligible: false, relPath, reason: "outside-project-root" };
