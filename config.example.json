@@ -9,7 +9,7 @@
   "captureMode": "session-upsert",
   "searchMode": "memory",
   "ingestionMode": "memory",
-  "recallMode": "thinking",
+  "recallMode": "fast",
   "graphContext": true,
   "maxContextChars": 7000,
   "maxMemoryResults": 6,
