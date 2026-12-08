@@ -110,7 +110,7 @@ The plugin resolves configuration from multiple layers (later layers override ea
 | `captureMode` | `session-upsert` | `turn`, `session-upsert`, `both`, or `off` |
 | `searchMode` | `memory` | `memory`, `knowledge`, or `both` |
 | `ingestionMode` | `memory` | `memory`, `knowledge`, or `auto` |
-| `recallMode` | `thinking` | Recall strategy passed to HydraDB |
+| `recallMode` | `fast` | Recall strategy passed to HydraDB |
 | `graphContext` | `true` | Include graph entity paths and relations in recall |
 | `maxContextChars` | `7000` | Max characters injected into Claude's context per prompt. Recall keeps 1200 characters of each chunk (700 when injected); a cut chunk or block ends with a `[truncated: N more characters ...]` marker |
 | `maxMemoryResults` | `6` | Max memory chunks returned per recall |

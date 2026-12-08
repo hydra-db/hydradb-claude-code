@@ -34,7 +34,7 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/plugin.mjs" doctor --json
   "captureMode": "off",
   "searchMode": "memory",
   "ingestionMode": "memory",
-  "recallMode": "thinking",
+  "recallMode": "fast",
   "graphContext": true,
   "maxContextChars": 7000,
   "requestTimeoutMs": 15000,
