@@ -38,7 +38,7 @@ async function pathExists(filePath) {
 // what is on disk, so these have to be named explicitly or they come straight
 // back and the next sync tries to delete them again.
 function removedPaths(summary) {
-  return (summary?.deletedFiles || []).map((entry) => entry.filePath).filter(Boolean);
+  return [...(summary?.deletedFiles || []).map((entry) => entry.filePath), ...(summary?.migratedFileKeys || [])].filter(Boolean);
 }
 
 async function inferInlinePluginDataDir() {

@@ -1,0 +1,63 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import test from "node:test";
+
+const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..");
+
+// A file edited through a symlinked workspace is tracked under the link path. A full sync must
+// keep that file and must not delete the shared source (review of #32).
+test("an edit through a symlinked root followed by a full sync deletes nothing", async () => {
+  const { syncWorkspace } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/workspace-sync.mjs")).href);
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "hydra-symlink-sync-"));
+  const real = path.join(base, "real");
+  fs.mkdirSync(real);
+  fs.writeFileSync(path.join(real, "notes.md"), "# Notes\n\nfirst text\n");
+  const link = path.join(base, "link");
+  fs.symlinkSync(real, link, "junction");
+
+  const realFile = path.join(real, "notes.md");
+  const linkFile = path.join(link, "notes.md");
+  const deleted = [];
+  const client = {
+    tenantId: "db",
+    subTenantId: "",
+    addMemories: async (batch) => ({ acceptedIds: (batch || []).map((item) => item.source_id).filter(Boolean), failedIds: [] }),
+    uploadKnowledge: async (batch) => ({ acceptedIds: (batch || []).map((item) => item.id).filter(Boolean), failedIds: [] }),
+    deleteKnowledge: async (ids) => {
+      deleted.push(...ids);
+      return { deletedIds: ids };
+    },
+    deleteMemories: async (ids) => {
+      deleted.push(...ids);
+      return { deletedIds: ids };
+    }
+  };
+  const config = {
+    includeGlobs: ["**/*.md"], excludeGlobs: [], maxFileSizeBytes: 1e6, maxFilesPerSync: 25, maxMemoryCharsPerChunk: 1e6,
+    maxMemoryChunksPerFile: 1, ingestionMode: "memory", writeTimeoutMs: 15000, userName: "", workspaceMemoryCustomInstructions: ""
+  };
+  // Tracked by an earlier hook run under the link path, with the digest of the old text.
+  const state = {
+    files: { [linkFile]: { digest: "stale", relPath: "notes.md", target: "memory", chunkCount: 1, syncedAt: "2026-11-01T00:00:00.000Z" } },
+    sessions: {},
+    lastSessionId: "",
+    lastRecall: null
+  };
+
+  // The edit arrives under the link path. The hook syncs that path only.
+  fs.writeFileSync(realFile, "# Notes\n\nsecond text\n");
+  const hookSummary = await syncWorkspace({ client, config, projectRoot: real, workspaceName: "w", state, candidatePaths: [linkFile] });
+  assert.equal(hookSummary.deleted, 0, JSON.stringify(hookSummary.deletedFiles));
+
+  // A full sync scans the real root. It must not treat the file as deleted.
+  const fullSummary = await syncWorkspace({ client, config, projectRoot: real, workspaceName: "w", state });
+  assert.deepEqual(fullSummary.deletedFiles, [], JSON.stringify(fullSummary.deletedFiles));
+  assert.deepEqual(deleted, [], `deleted ids: ${JSON.stringify(deleted)}`);
+  assert.equal(fs.existsSync(realFile), true);
+  const canonical = await fs.promises.realpath(realFile);
+  assert.ok(Object.keys(state.files).includes(canonical), `keys: ${JSON.stringify(Object.keys(state.files))}`);
+  assert.ok(!Object.keys(state.files).includes(linkFile), "link-path key should be migrated away");
+});
