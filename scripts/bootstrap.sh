@@ -63,7 +63,10 @@ fi
 # The file holds the API key: only its owner may read it, also when it is from an earlier run.
 chmod 600 "$CONFIG_PATH"
 # Single-quoted for the shell, so a path with spaces, $ or ` is pasted as plain text.
-QUOTED_CONFIG_PATH="'${CONFIG_PATH//\'/\'\\\'\'}'"
+# The replacement lives in a variable: bash 3.2 (macOS) and bash 4+ quote a literal
+# replacement string differently, so the inline form breaks paths containing a single quote.
+ESCAPED_SINGLE_QUOTE="'\\''"
+QUOTED_CONFIG_PATH="'${CONFIG_PATH//\'/$ESCAPED_SINGLE_QUOTE}'"
 
 # ── Syntax check ───────────────────────────────────────────────────────────────
 
