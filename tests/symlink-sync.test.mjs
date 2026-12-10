@@ -61,3 +61,43 @@ test("an edit through a symlinked root followed by a full sync deletes nothing",
   assert.ok(Object.keys(state.files).includes(canonical), `keys: ${JSON.stringify(Object.keys(state.files))}`);
   assert.ok(!Object.keys(state.files).includes(linkFile), "link-path key should be migrated away");
 });
+
+// A tracked file replaced by a symlink to another tracked file. The two records track different
+// relPaths, so they must not merge: the old content of a.md must still be deleted (review of #32).
+test("a file replaced by a symlink to another tracked file still has its old content deleted", async () => {
+  const { syncWorkspace } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/workspace-sync.mjs")).href);
+  const real = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "hydra-symlink-collide-")));
+  const aFile = path.join(real, "a.md");
+  const bFile = path.join(real, "b.md");
+  fs.writeFileSync(aFile, "# A\n\nold a text\n");
+  fs.writeFileSync(bFile, "# B\n\nb text\n");
+  const deletedIds = [];
+  const client = {
+    tenantId: "db",
+    subTenantId: "",
+    addMemories: async (batch) => ({ acceptedIds: (batch || []).map((item) => item.source_id).filter(Boolean), failedIds: [] }),
+    uploadKnowledge: async (batch) => ({ acceptedIds: (batch || []).map((item) => item.id).filter(Boolean), failedIds: [] }),
+    deleteKnowledge: async (ids) => { deletedIds.push(...ids); return { deletedIds: ids, failedIds: [] }; },
+    deleteMemories: async (ids) => { deletedIds.push(...ids); return { deletedIds: ids, failedIds: [] }; }
+  };
+  const config = {
+    includeGlobs: ["**/*.md"], excludeGlobs: [], maxFileSizeBytes: 1e6, maxFilesPerSync: 25, maxMemoryCharsPerChunk: 1e6,
+    maxMemoryChunksPerFile: 1, ingestionMode: "memory", writeTimeoutMs: 15000, userName: "", workspaceMemoryCustomInstructions: ""
+  };
+  const recordFor = (relPath) => ({ digest: "d-" + relPath, relPath, target: "memory", chunkCount: 1, syncedAt: "2026-11-01T00:00:00.000Z" });
+  // Stale record: a.md was tracked through a folder alias, and that alias path now resolves to b.md.
+  // The file-symlink form needs privileges that Windows may deny, so the alias is a folder junction.
+  const alias = fs.mkdtempSync(path.join(os.tmpdir(), "hydra-symlink-alias-"));
+  fs.rmdirSync(alias);
+  fs.symlinkSync(real, alias, "junction");
+  const aliasB = path.join(alias, "b.md");
+  const state = { files: { [aliasB]: recordFor("a.md"), [bFile]: recordFor("b.md") }, sessions: {}, lastSessionId: "", lastRecall: null };
+
+  const summary = await syncWorkspace({ client, config, projectRoot: real, workspaceName: "w", state });
+  assert.ok(
+    summary.deletedFiles.some((entry) => entry.path === "a.md"),
+    `deletedFiles: ${JSON.stringify(summary.deletedFiles)}`
+  );
+  const canonicalB = await fs.promises.realpath(bFile);
+  assert.ok(Object.keys(state.files).includes(canonicalB), `keys: ${JSON.stringify(Object.keys(state.files))}`);
+});

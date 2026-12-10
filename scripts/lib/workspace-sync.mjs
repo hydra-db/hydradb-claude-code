@@ -481,19 +481,33 @@ export async function syncWorkspace({
 
   // Re-key tracked files by real path. Entries written before this change may use a symlink path;
   // a full sync would see that path as deleted and remove the shared source. A canonical entry wins.
+  // Records merge only when they track the same relPath. A file replaced by a symlink to another
+  // file keeps its own record under its old key, so the deletion pass still removes its content.
   const migratedFileKeys = [];
-  const rekeyed = {};
   const existingFiles = state.files || {};
+  const rekeyed = {};
+  const keptAliases = {};
+  const aliases = [];
   for (const [key, entry] of Object.entries(existingFiles)) {
     const real = await canonicalPath(key);
-    if (real !== key) {
-      migratedFileKeys.push(key);
-    }
-    if (key === real || !(real in rekeyed)) {
+    if (key === real) {
       rekeyed[real] = entry;
+    } else {
+      aliases.push({ key, real, entry });
     }
   }
-  state.files = rekeyed;
+  for (const { key, real, entry } of aliases) {
+    const clash = rekeyed[real];
+    if (!clash) {
+      rekeyed[real] = entry;
+      migratedFileKeys.push(key);
+    } else if (clash.relPath === entry.relPath) {
+      migratedFileKeys.push(key);
+    } else {
+      keptAliases[key] = entry;
+    }
+  }
+  state.files = { ...rekeyed, ...keptAliases };
   summary.migratedFileKeys = migratedFileKeys;
 
   const staged = [];
