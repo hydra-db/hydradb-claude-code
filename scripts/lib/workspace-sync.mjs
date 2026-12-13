@@ -512,6 +512,7 @@ export async function syncWorkspace({
 
   const staged = [];
   const scannedPaths = new Set();
+  const liveRelPaths = new Set();
   const ineligibleByPath = new Map();
   const stagedByPath = new Map();
 
@@ -531,6 +532,7 @@ export async function syncWorkspace({
         continue;
       }
 
+      liveRelPaths.add(details.relPath);
       const previous = state.files[key];
       if (!force && previous && previous.digest === details.digest) {
         summary.skipped += 1;
@@ -608,6 +610,14 @@ export async function syncWorkspace({
       const wasDeleted = !scannedPaths.has(filePath);
       const ineligible = ineligibleByPath.get(filePath);
       const stagedEntry = stagedByPath.get(filePath);
+
+      // A live file still owns this relPath, so its source ids are current. Deleting them would
+      // remove live content, and a later sync would skip the file as unchanged. Drop the stale
+      // record only.
+      if (wasDeleted && previous?.relPath && liveRelPaths.has(previous.relPath)) {
+        delete state.files[filePath];
+        continue;
+      }
 
       if (previous?.target === "memory") {
         const movedAwayFromMemory = stagedEntry && stagedEntry.target !== "memory";

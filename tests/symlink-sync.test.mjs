@@ -92,6 +92,8 @@ test("a file replaced by a symlink to another tracked file still has its old con
   fs.symlinkSync(real, alias, "junction");
   const aliasB = path.join(alias, "b.md");
   const state = { files: { [aliasB]: recordFor("a.md"), [bFile]: recordFor("b.md") }, sessions: {}, lastSessionId: "", lastRecall: null };
+  // a.md is gone from disk: the stale record must delete its old content.
+  fs.unlinkSync(aFile);
 
   const summary = await syncWorkspace({ client, config, projectRoot: real, workspaceName: "w", state });
   assert.ok(
@@ -100,4 +102,44 @@ test("a file replaced by a symlink to another tracked file still has its old con
   );
   const canonicalB = await fs.promises.realpath(bFile);
   assert.ok(Object.keys(state.files).includes(canonicalB), `keys: ${JSON.stringify(Object.keys(state.files))}`);
+});
+
+// A live a.md, still on disk, with a stale alias record for the same relPath. The alias must not
+// delete the source id that the live a.md owns (review of #32).
+test("a stale alias record does not delete the source of a live file with the same relPath", async () => {
+  const { syncWorkspace } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/workspace-sync.mjs")).href);
+  const real = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "hydra-symlink-live-")));
+  const aFile = path.join(real, "a.md");
+  const bFile = path.join(real, "b.md");
+  fs.writeFileSync(aFile, "# A\n\nlive a text\n");
+  fs.writeFileSync(bFile, "# B\n\nb text\n");
+  const deletedIds = [];
+  const client = {
+    tenantId: "db",
+    subTenantId: "",
+    addMemories: async (batch) => ({ acceptedIds: (batch || []).map((item) => item.source_id).filter(Boolean), failedIds: [] }),
+    uploadKnowledge: async (batch) => ({ acceptedIds: (batch || []).map((item) => item.id).filter(Boolean), failedIds: [] }),
+    deleteKnowledge: async (ids) => { deletedIds.push(...ids); return { deletedIds: ids, failedIds: [] }; },
+    deleteMemories: async (ids) => { deletedIds.push(...ids); return { deletedIds: ids, failedIds: [] }; }
+  };
+  const config = {
+    includeGlobs: ["**/*.md"], excludeGlobs: [], maxFileSizeBytes: 1e6, maxFilesPerSync: 25, maxMemoryCharsPerChunk: 1e6,
+    maxMemoryChunksPerFile: 1, ingestionMode: "memory", writeTimeoutMs: 15000, userName: "", workspaceMemoryCustomInstructions: ""
+  };
+  const recordFor = (relPath) => ({ digest: "stale-" + relPath, relPath, target: "memory", chunkCount: 1, syncedAt: "2026-11-01T00:00:00.000Z" });
+  // Stale alias folder: its b.md path resolves to b.md, but the record carries a.md's relPath.
+  const alias = fs.mkdtempSync(path.join(os.tmpdir(), "hydra-symlink-live-alias-"));
+  fs.rmdirSync(alias);
+  fs.symlinkSync(real, alias, "junction");
+  const state = { files: { [path.join(alias, "b.md")]: recordFor("a.md"), [bFile]: recordFor("b.md") }, sessions: {}, lastSessionId: "", lastRecall: null };
+
+  const summary = await syncWorkspace({ client, config, projectRoot: real, workspaceName: "w", state });
+  assert.ok(
+    !summary.deletedFiles.some((entry) => entry.path === "a.md"),
+    `a.md was deleted while live: ${JSON.stringify(summary.deletedFiles)}`
+  );
+  assert.ok(
+    summary.syncedFiles.some((entry) => entry.path === "a.md"),
+    `a.md was not uploaded: ${JSON.stringify(summary.syncedFiles)}`
+  );
 });
