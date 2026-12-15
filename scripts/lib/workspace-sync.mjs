@@ -5,6 +5,7 @@ import path from "node:path";
 import {
   DEFAULT_WORKSPACE_MEMORY_INSTRUCTIONS
 } from "./hydra-client.mjs";
+import { HydraBillingError } from "./hydra/index.mjs";
 import { redactSecrets } from "./sanitize.mjs";
 
 const SKIPPED_DIRECTORIES = new Set([
@@ -381,6 +382,21 @@ function queuePendingDeletes(state, target, ids) {
 }
 
 /**
+ * List the memory chunk ids of a file's previous record that its new upload no longer stores.
+ * @param previous object - the file's record before this sync, if any
+ * @param file object - the staged file just stored ({ target, chunkCount })
+ * @param projectRoot string - absolute workspace root used to derive ids
+ * @return string[] - memory source ids to delete
+ */
+function supersededMemoryIds(previous, file, projectRoot) {
+  if (previous?.target !== "memory" || !previous.relPath) {
+    return [];
+  }
+  const current = new Set(file.target === "memory" ? memorySourceIds(projectRoot, previous.relPath, file.chunkCount) : []);
+  return memorySourceIds(projectRoot, previous.relPath, previous.chunkCount || 1).filter((id) => !current.has(id));
+}
+
+/**
  * Collect the source ids of every currently tracked file, by target.
  * @param state object - the workspace sync state record
  * @param projectRoot string - absolute workspace root used to derive ids
@@ -490,6 +506,13 @@ export async function syncWorkspace({
         summary.skippedFiles.push({ path: details.relPath, reason: "unchanged" });
         continue;
       }
+      // The starter credit could not pay for this exact content: sending it
+      // again never helps. An edit changes the digest and tries again.
+      if (!force && state.refusedFiles?.[filePath] === details.digest) {
+        summary.skipped += 1;
+        summary.skippedFiles.push({ path: details.relPath, reason: "plan-limited" });
+        continue;
+      }
 
       // A full batch defers the other changed files to the next sync. They were still checked
       // above, so the deletion pass below removes a file that is gone or no longer eligible and
@@ -523,34 +546,67 @@ export async function syncWorkspace({
   const memoryFiles = staged.filter((file) => file.target === "memory");
   const knowledgeFiles = staged.filter((file) => file.target === "knowledge");
 
+  // Ids the starter credit could not pay for, with the server's text for each.
+  const refusedIds = new Map();
+  const noteRefused = (refused = []) => {
+    for (const item of refused) {
+      refusedIds.set(item.id, item.message);
+    }
+  };
+
+  // A billing refusal (a 402) stops the sending, but what earlier batches got
+  // back is still recorded below before it is passed on, so a file stored or
+  // refused item by item is not sent again.
+  let billingRefusal = null;
+  const send = async (upload) => {
+    if (billingRefusal) {
+      return null;
+    }
+    try {
+      return await upload();
+    } catch (error) {
+      if (!(error instanceof HydraBillingError)) throw error;
+      billingRefusal = error;
+      return null;
+    }
+  };
+
   const acceptedMemoryIds = new Set();
   const memoryItems = memoryFiles.flatMap((file) => buildMemoryItems(file, projectRoot, config));
   for (const batch of batchMemoryItems(memoryItems, config.maxFileSizeBytes)) {
-    const { acceptedIds = [], failedIds = [] } =
-      (await client.addMemories(batch, { upsert: true, timeoutMs: config.writeTimeoutMs })) || {};
+    const answer = await send(() => client.addMemories(batch, { upsert: true, timeoutMs: config.writeTimeoutMs }));
+    if (!answer && billingRefusal) break;
+    const { acceptedIds = [], failedIds = [], refused } = answer || {};
+    noteRefused(refused);
     for (const id of acceptedIds) {
       acceptedMemoryIds.add(id);
     }
-    for (const id of failedIds) {
+    for (const id of failedIds.filter((id) => !refusedIds.has(id))) {
       summary.errors.push(`memory ingest failed for ${id}; retained for retry`);
     }
   }
 
   const acceptedKnowledgeIds = new Set();
-  for (let index = 0; index < knowledgeFiles.length; index += 5) {
+  for (let index = 0; index < knowledgeFiles.length && !billingRefusal; index += 5) {
     const batch = knowledgeFiles.slice(index, index + 5).map((file) =>
       buildKnowledgeItem(file, projectRoot, workspaceName)
     );
-    const { acceptedIds = [], failedIds = [] } = (await client.uploadKnowledge(batch)) || {};
+    const answer = await send(() => client.uploadKnowledge(batch));
+    if (!answer && billingRefusal) break;
+    const { acceptedIds = [], failedIds = [], refused } = answer || {};
+    noteRefused(refused);
     for (const id of acceptedIds) {
       acceptedKnowledgeIds.add(id);
     }
-    for (const id of failedIds) {
+    for (const id of failedIds.filter((id) => !refusedIds.has(id))) {
       summary.errors.push(`knowledge ingest failed for ${id}; retained for retry`);
     }
   }
 
-  if (candidatePaths == null) {
+  // Ids this sync's cleanup confirmed deleted, so they are not queued again below.
+  const confirmedDeletes = { memory: new Set(), knowledge: new Set() };
+
+  if (candidatePaths == null && !billingRefusal) {
     const memoryIdsToDelete = new Set();
     const knowledgeIdsToDelete = [];
     const deletedMemoryPaths = [];
@@ -638,6 +694,7 @@ export async function syncWorkspace({
           timeoutMs: config.writeTimeoutMs
         });
         deletedSet = new Set(result?.deletedIds || []);
+        deletedSet.forEach((id) => confirmedDeletes.memory.add(id));
       } catch (error) {
         summary.errors.push(`memory delete failed: ${error.message}`);
       }
@@ -661,6 +718,7 @@ export async function syncWorkspace({
           timeoutMs: config.writeTimeoutMs
         });
         deletedSet = new Set(result?.deletedIds || []);
+        deletedSet.forEach((id) => confirmedDeletes.knowledge.add(id));
       } catch (error) {
         summary.errors.push(`knowledge delete failed: ${error.message}`);
       }
@@ -686,13 +744,37 @@ export async function syncWorkspace({
         : [fileSourceId(projectRoot, file.relPath)];
     const acceptedSet = file.target === "memory" ? acceptedMemoryIds : acceptedKnowledgeIds;
     const acceptedHere = ids.filter((id) => acceptedSet.has(id));
-    if (!ids.length || acceptedHere.length !== ids.length) {
+    const refusedHere = ids.find((id) => refusedIds.has(id));
+    if (refusedHere) {
+      // Not retried: remember the content so later syncs skip it until it changes.
+      state.refusedFiles = { ...(state.refusedFiles || {}), [file.filePath]: file.digest };
+      summary.errors.push(`${file.relPath}: ${refusedIds.get(refusedHere)}`);
+    } else if (!ids.length || acceptedHere.length !== ids.length) {
       summary.errors.push(`${file.relPath}: ingest incomplete; retained for retry`);
+    }
+    if (refusedHere || !ids.length || acceptedHere.length !== ids.length) {
       if (acceptedHere.length) {
         const sink = file.target === "memory" ? rollbackMemoryIds : rollbackKnowledgeIds;
         sink.push(...acceptedHere);
       }
       continue;
+    }
+    // The record below replaces the only note of this file's old chunks. Queue
+    // the ones the new upload superseded (extra chunks after a shrink, or the old
+    // target's ids) unless the cleanup above already deleted them: an edit-hook
+    // sync has no cleanup pass, a 402 skips it, and a delete there can fail.
+    // The pending-delete drain below sends them, or the first sync after a 402.
+    const previous = state.files[file.filePath];
+    queuePendingDeletes(
+      state,
+      "memory",
+      supersededMemoryIds(previous, file, projectRoot).filter((id) => !confirmedDeletes.memory.has(id))
+    );
+    if (previous?.target === "knowledge" && file.target !== "knowledge") {
+      const knowledgeId = fileSourceId(projectRoot, previous.relPath);
+      if (!confirmedDeletes.knowledge.has(knowledgeId)) {
+        queuePendingDeletes(state, "knowledge", [knowledgeId]);
+      }
     }
     state.files[file.filePath] = {
       digest: file.digest,
@@ -701,9 +783,22 @@ export async function syncWorkspace({
       target: file.target,
       chunkCount: file.chunkCount
     };
+    if (state.refusedFiles?.[file.filePath]) {
+      const { [file.filePath]: _stored, ...stillRefused } = state.refusedFiles;
+      state.refusedFiles = stillRefused;
+    }
     summary.synced += 1;
     summary.syncedFiles.push({ path: file.relPath, target: file.target });
     summary.syncedAs[file.target] += 1;
+  }
+
+  // Writes are refused: queue the rollbacks for a later sync instead of sending
+  // them, and pass the refusal on with the state already up to date.
+  if (billingRefusal) {
+    queuePendingDeletes(state, "memory", rollbackMemoryIds);
+    queuePendingDeletes(state, "knowledge", rollbackKnowledgeIds);
+    billingRefusal.summary = summary;
+    throw billingRefusal;
   }
 
   // Retry rollback deletes carried over from earlier runs now that tracking is
