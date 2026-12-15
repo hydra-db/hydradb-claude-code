@@ -976,11 +976,13 @@ async function billingServer(answer) {
   const http = await import("node:http");
   const calls = { query: 0, ingest: 0, other: 0 };
   const server = http.createServer((req, res) => {
-    req.resume();
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", () => {
       const route = /ingest/.test(req.url) ? "ingest" : /query/.test(req.url) ? "query" : "other";
       calls[route] += 1;
-      const [status, body] = answer(route);
+      const ids = [...new Set([...Buffer.concat(chunks).toString("utf8").matchAll(/(?:claude-turn|manual-memory):[\w.:-]+/g)].map((m) => m[0]))];
+      const [status, body] = answer(route, ids);
       res.writeHead(status, { "content-type": "application/json" });
       res.end(JSON.stringify(body));
     });
@@ -1106,11 +1108,13 @@ test("a capture refused with 402 PLAN_LIMITED is dropped, and later hooks stop c
   }
 });
 
-test("an ingest item refused with PLAN_LIMITED is dropped and stops later captures", async () => {
-  const api = await billingServer((route) =>
+const ITEM_TEXT = "This document needs about $3.10 of starter credit and $1.20 is left. Upgrade to add it: https://app.hydradb.com/upgrade";
+
+test("an ingest item refused with PLAN_LIMITED is dropped, and later captures are still sent", async () => {
+  const api = await billingServer((route, ids) =>
     route === "query"
       ? [200, { success: true, data: { chunks: [] }, meta: {} }]
-      : [200, { success: true, data: { success: false, results: [{ id: "x", status: "failed", error: "credit spent", error_code: "PLAN_LIMITED" }] }, meta: {} }]
+      : [200, { success: false, data: { success: false, results: ids.map((id) => ({ id, status: "failed", error: ITEM_TEXT, error_code: "PLAN_LIMITED" })) }, meta: {} }]
   );
   const dataDir = tempDir("item-limited-data");
   const workspace = tempDir("item-limited-ws");
@@ -1122,13 +1126,92 @@ test("an ingest item refused with PLAN_LIMITED is dropped and stops later captur
   try {
     await turn(1);
     await turn(2);
-    assert.equal(api.calls.ingest, 1, "only the first capture is sent");
+    assert.equal(api.calls.ingest, 2, "one refused item does not stop the next capture, and is not sent again");
     const state = JSON.parse(fs.readFileSync(path.join(dataDir, "state.json"), "utf8"));
     assert.deepEqual(state.sessions.s.pendingCaptures, [], "refused turns are not queued for retry");
-    assert.equal(state.billing.write.code, "PLAN_LIMITED");
+    assert.equal(state.billing, undefined, "an item refusal does not block the workspace");
   } finally {
     api.close();
   }
+});
+
+test("a note refused item by item fails with the server's own text", async () => {
+  const api = await billingServer((route, ids) => [
+    200,
+    { success: false, data: { success: false, results: ids.map((id) => ({ id, status: "failed", error: ITEM_TEXT, error_code: "PLAN_LIMITED" })) }, meta: {} }
+  ]);
+  try {
+    const result = await new Promise((resolve) => {
+      execFile(
+        process.execPath,
+        [PLUGIN, "ingest", "--note", "the orders service reads from the orders queue"],
+        {
+          cwd: tempDir("note-limited-ws"),
+          env: { ...CLEAN_ENV, HYDRADB_API_KEY: "test-key", HYDRADB_DATABASE: "test-db", HYDRADB_BASE_URL: api.url, CLAUDE_PLUGIN_DATA: tempDir("note-limited-data") }
+        },
+        (error, stdout, stderr) => resolve({ code: error ? error.code : 0, stdout, stderr })
+      );
+    });
+    assert.equal(result.code, 1);
+    assert.equal(result.stderr, `${ITEM_TEXT}\n`);
+    assert.equal(api.calls.ingest, 1);
+  } finally {
+    api.close();
+  }
+});
+
+test("classifyIngestion names the items refused with PLAN_LIMITED and their text", async () => {
+  const { classifyIngestion } = await wrapperModule();
+  const result = classifyIngestion(["a", "b"], {
+    results: [
+      { id: "a", status: "queued" },
+      { id: "b", status: "failed", error: ITEM_TEXT, error_code: "PLAN_LIMITED" }
+    ]
+  });
+  assert.deepEqual(result.acceptedIds, ["a"]);
+  assert.deepEqual(result.failedIds, ["b"]);
+  assert.deepEqual(result.refused, [{ id: "b", message: ITEM_TEXT }]);
+});
+
+test("a sync keeps sending after a file is refused with PLAN_LIMITED, and does not send that file again", async () => {
+  const { syncWorkspace } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/workspace-sync.mjs")).href);
+  const project = tempDir("item-sync");
+  fs.writeFileSync(path.join(project, "big.md"), "# big\n\nthe big document\n");
+  fs.writeFileSync(path.join(project, "small.md"), "# small\n\nthe small document\n");
+  const state = { files: {}, sessions: {}, lastSessionId: "", lastRecall: null };
+  const sent = [];
+  const client = {
+    tenantId: "db",
+    subTenantId: "",
+    addMemories: async (batch) => {
+      const ids = batch.map((item) => item.source_id);
+      sent.push(...batch.map((item) => item.title || item.text));
+      const refused = batch.filter((item) => /big/.test(item.text)).map((item) => item.source_id);
+      return { acceptedIds: ids.filter((id) => !refused.includes(id)), failedIds: refused, refused: refused.map((id) => ({ id, message: ITEM_TEXT })) };
+    },
+    uploadKnowledge: async () => ({ acceptedIds: [], failedIds: [] }),
+    deleteKnowledge: async (ids) => ({ deletedIds: ids, failedIds: [] }),
+    deleteMemories: async (ids) => ({ deletedIds: ids, failedIds: [] })
+  };
+  const config = {
+    includeGlobs: ["**/*.md"], excludeGlobs: [], maxFileSizeBytes: 1e6, maxFilesPerSync: 10, maxMemoryCharsPerChunk: 1e6,
+    maxMemoryChunksPerFile: 1, ingestionMode: "memory", writeTimeoutMs: 15000, userName: "", workspaceMemoryCustomInstructions: ""
+  };
+  const first = await syncWorkspace({ client, config, projectRoot: project, workspaceName: "item-sync", state });
+  assert.equal(sent.length, 2);
+  assert.ok(state.files[path.join(project, "small.md")], "the file that fits is stored");
+  assert.ok(!state.files[path.join(project, "big.md")]);
+  assert.deepEqual(first.errors, [`big.md: ${ITEM_TEXT}`], "the server's own text, not a retry note");
+
+  const second = await syncWorkspace({ client, config, projectRoot: project, workspaceName: "item-sync", state });
+  assert.equal(sent.length, 2, "the refused file is not sent again while it is unchanged");
+  assert.deepEqual(second.errors, []);
+
+  fs.writeFileSync(path.join(project, "big.md"), "# trimmed\n\nnow shorter\n");
+  await syncWorkspace({ client, config, projectRoot: project, workspaceName: "item-sync", state });
+  assert.equal(sent.length, 3, "an edit tries the file again");
+  assert.ok(state.files[path.join(project, "big.md")]);
+  assert.deepEqual(state.refusedFiles, {});
 });
 
 test("recall that hits the daily read limit says so once, then pauses until it resets", async () => {

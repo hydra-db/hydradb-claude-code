@@ -13,7 +13,7 @@ import {
   DEFAULT_MEMORY_CAPTURE_INSTRUCTIONS,
   HydraClient
 } from "./lib/hydra-client.mjs";
-import { HydraBillingError, planRefusal } from "./lib/hydra/index.mjs";
+import { HydraBillingError } from "./lib/hydra/index.mjs";
 import { redactSecrets, wasRedacted } from "./lib/sanitize.mjs";
 import {
   addPendingSyncPaths,
@@ -321,8 +321,11 @@ async function performRecall(client, config, query) {
  * @param label string - short description used in the thrown message
  */
 function assertIngestAccepted(result, label) {
-  if (result?.planLimited) {
-    throw new HydraBillingError(planRefusal());
+  // An item the starter credit could not pay for fails with the server's own
+  // text. It is a plan refusal (never retried), but for this item only.
+  const refused = result && Array.isArray(result.refused) ? result.refused : [];
+  if (refused.length) {
+    throw new HydraBillingError({ code: "PLAN_LIMITED", message: refused[0].message, resetsAt: null });
   }
   const failedIds = result && Array.isArray(result.failedIds) ? result.failedIds : [];
   if (failedIds.length) {

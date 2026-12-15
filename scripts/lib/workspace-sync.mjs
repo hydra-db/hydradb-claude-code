@@ -490,6 +490,13 @@ export async function syncWorkspace({
         summary.skippedFiles.push({ path: details.relPath, reason: "unchanged" });
         continue;
       }
+      // The starter credit could not pay for this exact content: sending it
+      // again never helps. An edit changes the digest and tries again.
+      if (!force && state.refusedFiles?.[filePath] === details.digest) {
+        summary.skipped += 1;
+        summary.skippedFiles.push({ path: details.relPath, reason: "plan-limited" });
+        continue;
+      }
 
       // A full batch defers the other changed files to the next sync. They were still checked
       // above, so the deletion pass below removes a file that is gone or no longer eligible and
@@ -523,15 +530,24 @@ export async function syncWorkspace({
   const memoryFiles = staged.filter((file) => file.target === "memory");
   const knowledgeFiles = staged.filter((file) => file.target === "knowledge");
 
+  // Ids the starter credit could not pay for, with the server's text for each.
+  const refusedIds = new Map();
+  const noteRefused = (refused = []) => {
+    for (const item of refused) {
+      refusedIds.set(item.id, item.message);
+    }
+  };
+
   const acceptedMemoryIds = new Set();
   const memoryItems = memoryFiles.flatMap((file) => buildMemoryItems(file, projectRoot, config));
   for (const batch of batchMemoryItems(memoryItems, config.maxFileSizeBytes)) {
-    const { acceptedIds = [], failedIds = [] } =
+    const { acceptedIds = [], failedIds = [], refused } =
       (await client.addMemories(batch, { upsert: true, timeoutMs: config.writeTimeoutMs })) || {};
+    noteRefused(refused);
     for (const id of acceptedIds) {
       acceptedMemoryIds.add(id);
     }
-    for (const id of failedIds) {
+    for (const id of failedIds.filter((id) => !refusedIds.has(id))) {
       summary.errors.push(`memory ingest failed for ${id}; retained for retry`);
     }
   }
@@ -541,11 +557,12 @@ export async function syncWorkspace({
     const batch = knowledgeFiles.slice(index, index + 5).map((file) =>
       buildKnowledgeItem(file, projectRoot, workspaceName)
     );
-    const { acceptedIds = [], failedIds = [] } = (await client.uploadKnowledge(batch)) || {};
+    const { acceptedIds = [], failedIds = [], refused } = (await client.uploadKnowledge(batch)) || {};
+    noteRefused(refused);
     for (const id of acceptedIds) {
       acceptedKnowledgeIds.add(id);
     }
-    for (const id of failedIds) {
+    for (const id of failedIds.filter((id) => !refusedIds.has(id))) {
       summary.errors.push(`knowledge ingest failed for ${id}; retained for retry`);
     }
   }
@@ -686,8 +703,15 @@ export async function syncWorkspace({
         : [fileSourceId(projectRoot, file.relPath)];
     const acceptedSet = file.target === "memory" ? acceptedMemoryIds : acceptedKnowledgeIds;
     const acceptedHere = ids.filter((id) => acceptedSet.has(id));
-    if (!ids.length || acceptedHere.length !== ids.length) {
+    const refusedHere = ids.find((id) => refusedIds.has(id));
+    if (refusedHere) {
+      // Not retried: remember the content so later syncs skip it until it changes.
+      state.refusedFiles = { ...(state.refusedFiles || {}), [file.filePath]: file.digest };
+      summary.errors.push(`${file.relPath}: ${refusedIds.get(refusedHere)}`);
+    } else if (!ids.length || acceptedHere.length !== ids.length) {
       summary.errors.push(`${file.relPath}: ingest incomplete; retained for retry`);
+    }
+    if (refusedHere || !ids.length || acceptedHere.length !== ids.length) {
       if (acceptedHere.length) {
         const sink = file.target === "memory" ? rollbackMemoryIds : rollbackKnowledgeIds;
         sink.push(...acceptedHere);
@@ -701,6 +725,10 @@ export async function syncWorkspace({
       target: file.target,
       chunkCount: file.chunkCount
     };
+    if (state.refusedFiles?.[file.filePath]) {
+      const { [file.filePath]: _stored, ...stillRefused } = state.refusedFiles;
+      state.refusedFiles = stillRefused;
+    }
     summary.synced += 1;
     summary.syncedFiles.push({ path: file.relPath, target: file.target });
     summary.syncedAs[file.target] += 1;

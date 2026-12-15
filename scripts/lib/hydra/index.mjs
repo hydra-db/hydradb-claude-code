@@ -302,8 +302,17 @@ function classifyDeletion(requestedIds, envelope, data) {
   return count >= requestedIds.length ? all : none;
 }
 
-function hasPlanLimitedItem(data) {
-  return Array.isArray(data?.results) && data.results.some((r) => r && r.error_code === "PLAN_LIMITED");
+// Items the starter credit could not pay for (error_code PLAN_LIMITED in a
+// 200 answer), with the server's own text for each. Retrying such an item never
+// helps, but other items, or a smaller one, may still fit the remaining credit,
+// so this refuses the item and never the workspace.
+function planLimitedItems(data) {
+  if (!Array.isArray(data?.results)) {
+    return [];
+  }
+  return data.results
+    .filter((r) => r && r.id != null && r.error_code === "PLAN_LIMITED")
+    .map((r) => ({ id: String(r.id), message: typeof r.error === "string" && r.error ? r.error : planRefusal().message }));
 }
 
 /**
@@ -315,7 +324,7 @@ function hasPlanLimitedItem(data) {
 export function classifyIngestion(requestedIds, data = {}) {
   const ids = (requestedIds || []).map((id) => String(id));
   if (!ids.length) {
-    return { acceptedIds: [], failedIds: [], planLimited: false };
+    return { acceptedIds: [], failedIds: [], refused: [] };
   }
   const results = Array.isArray(data.results) ? data.results : [];
   // Accept an id only when a result confirms it without a failure signal; an id
@@ -331,8 +340,8 @@ export function classifyIngestion(requestedIds, data = {}) {
   return {
     acceptedIds: accepted,
     failedIds: ids.filter((id) => !acceptedSet.has(id)),
-    // An item the starter credit could not pay for: retrying it never helps.
-    planLimited: hasPlanLimitedItem(data)
+    // Failed ids the starter credit could not pay for: never retry these.
+    refused: planLimitedItems(data).filter((item) => ids.includes(item.id))
   };
 }
 
@@ -416,9 +425,7 @@ export function createHydraWrapper({
     billingChanged(fresh ? block : null);
   }
 
-  // `refusalIn` reads a refusal out of a successful answer (an ingest whose
-  // items the starter credit could not pay for); it counts as a refusal too.
-  async function call(label, timeoutMs, invoke, surface = "read", refusalIn = () => null) {
+  async function call(label, timeoutMs, invoke, surface = "read") {
     if (constructionError) {
       throw translateError(constructionError, label, timeoutMs);
     }
@@ -442,10 +449,7 @@ export function createHydraWrapper({
       }
       throw translated;
     }
-    const refusal = refusalIn(unwrapAndNormalize(result));
-    if (refusal) {
-      recordRefusal(new HydraBillingError(refusal), surface);
-    } else if (blocks[surface]) {
+    if (blocks[surface]) {
       delete blocks[surface];
       billingChanged(null);
     }
@@ -501,18 +505,10 @@ export function createHydraWrapper({
         ...(args.documents != null ? { documents: args.documents } : {}),
         ...(args.upsert != null ? { upsert: String(args.upsert) } : {})
       };
-      // An item the starter credit could not pay for means later writes are
-      // refused the same way, so they stop as after a 402 PLAN_LIMITED.
       return requireResult(
         "/context/ingest",
         unwrapAndNormalize(
-          await call(
-            "/context/ingest",
-            timeoutMs,
-            () => client.context.ingest(request, requestOptions(timeoutMs)),
-            "write",
-            (data) => (hasPlanLimitedItem(data) ? planRefusal() : null)
-          )
+          await call("/context/ingest", timeoutMs, () => client.context.ingest(request, requestOptions(timeoutMs)), "write")
         ),
         (data) => "results" in data
       );
