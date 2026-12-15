@@ -951,3 +951,258 @@ test("bootstrap points at a config file the plugin reads, and leaves the home fo
   assert.equal(status.configured, true, JSON.stringify(status.errors));
   assert.ok(status.configSources.includes(configPath));
 });
+
+// ---- billing refusals (402 PLAN_LIMITED / DAILY_*) ------------------------------------------
+
+const UPGRADE_URL = "https://app.hydradb.com/upgrade?ws=test";
+
+/** The API's 402 body for a refusal: the fields ride in `detail`. */
+function refusalBody(code, fields) {
+  return {
+    success: false,
+    data: null,
+    error: { code, message: "server wording" },
+    meta: { request_id: "req-1", api_version: "2" },
+    detail: { success: false, message: "server wording", error_code: code, upgrade_url: UPGRADE_URL, ...fields }
+  };
+}
+const PLAN_LIMITED = refusalBody("PLAN_LIMITED", { state: "limited", reason: "credit_expired" });
+const dailyReads = (resetsAt) =>
+  refusalBody("DAILY_READ_LIMIT", { state: "limited", counter: "reads", limit: 100, used: 100, resets_at: resetsAt });
+const PLAN_MESSAGE = `Your HydraDB workspace is read-only until you add a plan: ${UPGRADE_URL}`;
+
+/** A fake API that answers every request with `answer(req)` and counts requests per route. */
+async function billingServer(answer) {
+  const http = await import("node:http");
+  const calls = { query: 0, ingest: 0, other: 0 };
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      const route = /ingest/.test(req.url) ? "ingest" : /query/.test(req.url) ? "query" : "other";
+      calls[route] += 1;
+      const [status, body] = answer(route);
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify(body));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return { calls, url: `http://127.0.0.1:${server.address().port}`, close: () => server.close() };
+}
+
+const wrapperModule = () => import(pathToFileURL(path.join(ROOT, "scripts/lib/hydra/index.mjs")).href);
+const jsonResponse = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+test("a 402 PLAN_LIMITED is sent once, never retried, and reads as one plain message", async () => {
+  const { createHydraWrapper, HydraBillingError } = await wrapperModule();
+  let calls = 0;
+  const changes = [];
+  const wrapper = createHydraWrapper({
+    apiKey: "test-api-key-billing",
+    tenantId: "db",
+    baseUrl: "http://127.0.0.1:9",
+    fetch: async () => {
+      calls += 1;
+      return jsonResponse(402, PLAN_LIMITED);
+    },
+    onBillingChange: (blocks, fresh) => changes.push({ blocks, fresh })
+  });
+  const error = await wrapper.context.ingest({ kind: "memory", memories: "[]" }).catch((caught) => caught);
+  assert.ok(error instanceof HydraBillingError);
+  assert.equal(error.message, PLAN_MESSAGE);
+  assert.equal(error.upgradeUrl, UPGRADE_URL);
+  assert.equal(calls, 1, "the refused call is not retried");
+  await assert.rejects(wrapper.context.ingest({ kind: "memory", memories: "[]" }), { message: PLAN_MESSAGE });
+  assert.equal(calls, 1, "a later write in the same run is not sent");
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0].blocks.write.code, "PLAN_LIMITED");
+  assert.equal(changes[0].blocks.read, undefined, "a refused write leaves reads allowed");
+});
+
+test("the old FREE_PLAN_DEPRECATED 402 is handled like PLAN_LIMITED", async () => {
+  const { parseBillingRefusal } = await wrapperModule();
+  const refusal = parseBillingRefusal(402, { error: { code: "FREE_PLAN_DEPRECATED" }, detail: { upgrade_url: UPGRADE_URL } });
+  assert.equal(refusal.message, PLAN_MESSAGE);
+  assert.equal(refusal.resetsAt, null);
+  assert.equal(parseBillingRefusal(402, { error: { code: "SOMETHING_ELSE" } }), null);
+  assert.equal(parseBillingRefusal(429, PLAN_LIMITED), null);
+});
+
+test("a daily limit pauses background calls until resets_at, then they run again", async () => {
+  const { createHydraWrapper, HydraBillingError } = await wrapperModule();
+  const resetsAt = new Date(Date.now() + 3600_000).toISOString().replace(/\.\d+Z$/, "Z");
+  let calls = 0;
+  let kept;
+  const first = createHydraWrapper({
+    apiKey: "test-api-key-billing",
+    tenantId: "db",
+    baseUrl: "http://127.0.0.1:9",
+    skipWhileBlocked: true,
+    fetch: async () => {
+      calls += 1;
+      return jsonResponse(402, dailyReads(resetsAt));
+    },
+    onBillingChange: (blocks) => {
+      kept = blocks;
+    }
+  });
+  const error = await first.context.query({ query: "q" }).catch((caught) => caught);
+  assert.ok(error instanceof HydraBillingError);
+  assert.equal(error.message, `Daily reads limit reached (100/100); resets at ${resetsAt}`);
+  assert.equal(error.resetsAt, resetsAt);
+  assert.equal(kept.read.until, new Date(resetsAt).toISOString());
+
+  // The next hook is a new process that starts from the kept refusal.
+  const ok = async () => {
+    calls += 1;
+    return jsonResponse(200, { success: true, data: { chunks: [] }, meta: {} });
+  };
+  const next = createHydraWrapper({ apiKey: "k", tenantId: "db", baseUrl: "http://127.0.0.1:9", skipWhileBlocked: true, billingBlocks: kept, fetch: ok });
+  await assert.rejects(next.context.query({ query: "q" }), (caught) => caught.skipped === true);
+  assert.equal(calls, 1, "no call before resets_at");
+
+  const past = { read: { ...kept.read, until: new Date(Date.now() - 1000).toISOString() } };
+  let cleared;
+  const later = createHydraWrapper({
+    apiKey: "k",
+    tenantId: "db",
+    baseUrl: "http://127.0.0.1:9",
+    skipWhileBlocked: true,
+    billingBlocks: past,
+    fetch: ok,
+    onBillingChange: (blocks) => {
+      cleared = blocks;
+    }
+  });
+  await later.context.query({ query: "q" });
+  assert.equal(calls, 2, "after resets_at the call is sent");
+  assert.deepEqual(cleared, {}, "a success clears the refusal");
+});
+
+test("a capture refused with 402 PLAN_LIMITED is dropped, and later hooks stop calling the API", async () => {
+  const api = await billingServer((route) => (route === "query" ? [200, { success: true, data: { chunks: [] }, meta: {} }] : [402, PLAN_LIMITED]));
+  const dataDir = tempDir("plan-limited-data");
+  const workspace = tempDir("plan-limited-ws");
+  const env = { HYDRADB_API_KEY: "test-key", HYDRADB_DATABASE: "test-db", HYDRADB_BASE_URL: api.url, HYDRADB_CAPTURE_MODE: "turn", CLAUDE_PLUGIN_DATA: dataDir };
+  const turn = async (n) => {
+    await runHook("user-prompt-submit", { env, cwd: workspace, stdin: JSON.stringify({ session_id: "s", prompt: `which queue does service ${n} read from?` }) });
+    return runHook("stop", { env, cwd: workspace, stdin: JSON.stringify({ session_id: "s", last_assistant_message: `Service ${n} reads from the orders queue.` }) });
+  };
+  try {
+    const first = await turn(1);
+    assert.equal(first.code, 0);
+    assert.equal(api.calls.ingest, 1, "the refused capture is sent once");
+    assert.equal(first.stderr.trim(), `[hydradb] ${PLAN_MESSAGE}`);
+    const state = JSON.parse(fs.readFileSync(path.join(dataDir, "state.json"), "utf8"));
+    assert.deepEqual(state.sessions.s.pendingCaptures, [], "the refused turn is not queued for retry");
+    assert.equal(state.billing.write.code, "PLAN_LIMITED");
+
+    const second = await turn(2);
+    assert.equal(second.code, 0);
+    assert.equal(api.calls.ingest, 1, "the next stop does not call the API");
+    assert.equal(second.stderr, "", "the refusal is reported once, not per hook");
+    assert.equal(api.calls.query, 2, "recall still runs: a limited workspace can read");
+  } finally {
+    api.close();
+  }
+});
+
+test("an ingest item refused with PLAN_LIMITED is dropped and stops later captures", async () => {
+  const api = await billingServer((route) =>
+    route === "query"
+      ? [200, { success: true, data: { chunks: [] }, meta: {} }]
+      : [200, { success: true, data: { success: false, results: [{ id: "x", status: "failed", error: "credit spent", error_code: "PLAN_LIMITED" }] }, meta: {} }]
+  );
+  const dataDir = tempDir("item-limited-data");
+  const workspace = tempDir("item-limited-ws");
+  const env = { HYDRADB_API_KEY: "test-key", HYDRADB_DATABASE: "test-db", HYDRADB_BASE_URL: api.url, HYDRADB_CAPTURE_MODE: "turn", CLAUDE_PLUGIN_DATA: dataDir };
+  const turn = async (n) => {
+    await runHook("user-prompt-submit", { env, cwd: workspace, stdin: JSON.stringify({ session_id: "s", prompt: `which queue does service ${n} read from?` }) });
+    return runHook("stop", { env, cwd: workspace, stdin: JSON.stringify({ session_id: "s", last_assistant_message: `Service ${n} reads from the orders queue.` }) });
+  };
+  try {
+    await turn(1);
+    await turn(2);
+    assert.equal(api.calls.ingest, 1, "only the first capture is sent");
+    const state = JSON.parse(fs.readFileSync(path.join(dataDir, "state.json"), "utf8"));
+    assert.deepEqual(state.sessions.s.pendingCaptures, [], "refused turns are not queued for retry");
+    assert.equal(state.billing.write.code, "PLAN_LIMITED");
+  } finally {
+    api.close();
+  }
+});
+
+test("recall that hits the daily read limit says so once, then pauses until it resets", async () => {
+  const resetsAt = new Date(Date.now() + 3600_000).toISOString().replace(/\.\d+Z$/, "Z");
+  const api = await billingServer(() => [402, dailyReads(resetsAt)]);
+  const dataDir = tempDir("daily-data");
+  const workspace = tempDir("daily-ws");
+  const env = { HYDRADB_API_KEY: "test-key", HYDRADB_DATABASE: "test-db", HYDRADB_BASE_URL: api.url, HYDRADB_SEARCH_MODE: "both", CLAUDE_PLUGIN_DATA: dataDir };
+  const prompt = (text) => runHook("user-prompt-submit", { env, cwd: workspace, stdin: JSON.stringify({ session_id: "d", prompt: text }) });
+  try {
+    const first = await prompt("what database does the billing service use?");
+    assert.equal(first.code, 0);
+    const message = `Daily reads limit reached (100/100); resets at ${resetsAt}`;
+    const context = JSON.parse(first.stdout).hookSpecificOutput.additionalContext;
+    assert.ok(context.includes(`recall was unavailable (${message})`), context);
+    assert.equal(api.calls.query, 2);
+
+    const second = await prompt("and which queue does it read from?");
+    assert.equal(second.code, 0);
+    assert.equal(api.calls.query, 2, "no recall is sent before the limit resets");
+    assert.equal(second.stdout, "", "the refusal is not repeated on every prompt");
+  } finally {
+    api.close();
+  }
+});
+
+test("the query command fails with the refusal's message alone", async () => {
+  const api = await billingServer(() => [402, PLAN_LIMITED]);
+  try {
+    const result = await new Promise((resolve) => {
+      execFile(
+        process.execPath,
+        [PLUGIN, "query", "which", "queue?"],
+        {
+          cwd: tempDir("query-limited-ws"),
+          env: { ...CLEAN_ENV, HYDRADB_API_KEY: "test-key", HYDRADB_DATABASE: "test-db", HYDRADB_BASE_URL: api.url, CLAUDE_PLUGIN_DATA: tempDir("query-limited-data") }
+        },
+        (error, stdout, stderr) => resolve({ code: error ? error.code : 0, stdout, stderr })
+      );
+    });
+    assert.equal(result.code, 1);
+    assert.equal(result.stderr, `${PLAN_MESSAGE}\n`, "one line, no stack trace");
+    assert.equal(result.stdout, "");
+    assert.equal(api.calls.query, 1);
+  } finally {
+    api.close();
+  }
+});
+
+test("a file sync refused with 402 PLAN_LIMITED keeps the edit queued and the next edit makes no call", async () => {
+  const { takePendingSyncPaths } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/state.mjs")).href);
+  const api = await billingServer(() => [402, PLAN_LIMITED]);
+  const dataDir = tempDir("sync-limited-data");
+  const workspace = tempDir("sync-limited-ws");
+  const env = { HYDRADB_API_KEY: "test-key", HYDRADB_DATABASE: "test-db", HYDRADB_BASE_URL: api.url, CLAUDE_PLUGIN_DATA: dataDir };
+  const edit = (name) => {
+    const file = path.join(workspace, name);
+    fs.writeFileSync(file, `# ${name}\n\nThe orders service reads from the orders queue.\n`);
+    return runHook("post-tool-use", { env, cwd: workspace, stdin: JSON.stringify({ tool_name: "Write", tool_input: { file_path: file } }) });
+  };
+  try {
+    const first = await edit("a.md");
+    assert.equal(first.code, 0, "a refused sync is not a hook failure");
+    assert.equal(first.stderr.trim(), `[hydradb] ${PLAN_MESSAGE}`);
+    const sent = api.calls.ingest + api.calls.other;
+    assert.equal(api.calls.ingest, 1);
+
+    const second = await edit("b.md");
+    assert.equal(second.code, 0);
+    assert.equal(second.stderr, "");
+    assert.equal(api.calls.ingest + api.calls.other, sent, "no call while writes are refused");
+    const queued = (await takePendingSyncPaths(dataDir, workspace)).map((file) => path.basename(file)).sort();
+    assert.deepEqual(queued, ["a.md", "b.md"], "both edits wait for the first sync after the workspace pays");
+  } finally {
+    api.close();
+  }
+});
