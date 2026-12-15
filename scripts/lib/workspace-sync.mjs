@@ -5,6 +5,7 @@ import path from "node:path";
 import {
   DEFAULT_WORKSPACE_MEMORY_INSTRUCTIONS
 } from "./hydra-client.mjs";
+import { HydraBillingError } from "./hydra/index.mjs";
 import { redactSecrets } from "./sanitize.mjs";
 
 const SKIPPED_DIRECTORIES = new Set([
@@ -538,11 +539,29 @@ export async function syncWorkspace({
     }
   };
 
+  // A billing refusal (a 402) stops the sending, but what earlier batches got
+  // back is still recorded below before it is passed on, so a file stored or
+  // refused item by item is not sent again.
+  let billingRefusal = null;
+  const send = async (upload) => {
+    if (billingRefusal) {
+      return null;
+    }
+    try {
+      return await upload();
+    } catch (error) {
+      if (!(error instanceof HydraBillingError)) throw error;
+      billingRefusal = error;
+      return null;
+    }
+  };
+
   const acceptedMemoryIds = new Set();
   const memoryItems = memoryFiles.flatMap((file) => buildMemoryItems(file, projectRoot, config));
   for (const batch of batchMemoryItems(memoryItems, config.maxFileSizeBytes)) {
-    const { acceptedIds = [], failedIds = [], refused } =
-      (await client.addMemories(batch, { upsert: true, timeoutMs: config.writeTimeoutMs })) || {};
+    const answer = await send(() => client.addMemories(batch, { upsert: true, timeoutMs: config.writeTimeoutMs }));
+    if (!answer && billingRefusal) break;
+    const { acceptedIds = [], failedIds = [], refused } = answer || {};
     noteRefused(refused);
     for (const id of acceptedIds) {
       acceptedMemoryIds.add(id);
@@ -553,11 +572,13 @@ export async function syncWorkspace({
   }
 
   const acceptedKnowledgeIds = new Set();
-  for (let index = 0; index < knowledgeFiles.length; index += 5) {
+  for (let index = 0; index < knowledgeFiles.length && !billingRefusal; index += 5) {
     const batch = knowledgeFiles.slice(index, index + 5).map((file) =>
       buildKnowledgeItem(file, projectRoot, workspaceName)
     );
-    const { acceptedIds = [], failedIds = [], refused } = (await client.uploadKnowledge(batch)) || {};
+    const answer = await send(() => client.uploadKnowledge(batch));
+    if (!answer && billingRefusal) break;
+    const { acceptedIds = [], failedIds = [], refused } = answer || {};
     noteRefused(refused);
     for (const id of acceptedIds) {
       acceptedKnowledgeIds.add(id);
@@ -567,7 +588,7 @@ export async function syncWorkspace({
     }
   }
 
-  if (candidatePaths == null) {
+  if (candidatePaths == null && !billingRefusal) {
     const memoryIdsToDelete = new Set();
     const knowledgeIdsToDelete = [];
     const deletedMemoryPaths = [];
@@ -732,6 +753,15 @@ export async function syncWorkspace({
     summary.synced += 1;
     summary.syncedFiles.push({ path: file.relPath, target: file.target });
     summary.syncedAs[file.target] += 1;
+  }
+
+  // Writes are refused: queue the rollbacks for a later sync instead of sending
+  // them, and pass the refusal on with the state already up to date.
+  if (billingRefusal) {
+    queuePendingDeletes(state, "memory", rollbackMemoryIds);
+    queuePendingDeletes(state, "knowledge", rollbackKnowledgeIds);
+    billingRefusal.summary = summary;
+    throw billingRefusal;
   }
 
   // Retry rollback deletes carried over from earlier runs now that tracking is

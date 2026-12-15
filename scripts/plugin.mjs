@@ -21,6 +21,7 @@ import {
   readState,
   selectSession,
   takePendingSyncPaths,
+  updateState,
   withWorkspaceSyncLock,
   writeState
 } from "./lib/state.mjs";
@@ -161,12 +162,43 @@ function digest(value) {
 // State writes started by a billing refusal; main waits for them before exiting.
 const pendingWrites = [];
 
-// Keep the workspace's billing refusals in state.json, so the next hook (a new
+// Projects with different credentials share one data folder, so refusals are
+// kept per API endpoint, database and key. The key is only ever hashed.
+function billingScope(config) {
+  const baseUrl = String(config.apiBaseUrl || "").replace(/\/+$/g, "");
+  return digest(`${baseUrl}\n${config.tenantId || ""}\n${digest(String(config.apiKey || ""))}`).slice(0, 32);
+}
+
+function sameBlock(a, b) {
+  return Boolean(a && b) && a.code === b.code && a.since === b.since;
+}
+
+// Keep a workspace's billing refusals in state.json, so the next hook (a new
 // process) does not call the API again before the refusal can have changed.
-async function persistBilling(dataDir, blocks) {
-  const state = await readState(dataDir);
-  state.billing = blocks;
-  await writeState(dataDir, state);
+// Only the surfaces this change names move, under the state lock, against what
+// is on disk now: a set keeps a newer refusal another hook recorded, and a
+// clear removes only the refusal the clearing call saw.
+async function persistBillingChange(dataDir, scope, change) {
+  await updateState(dataDir, (current) => {
+    const all = current.billing && typeof current.billing === "object" && !Array.isArray(current.billing) ? { ...current.billing } : {};
+    const mine = { ...(all[scope] || {}) };
+    for (const surface of change.surfaces) {
+      const onDisk = mine[surface];
+      if (change.set) {
+        if (!onDisk || !(Date.parse(onDisk.since) > Date.parse(change.set.since))) {
+          mine[surface] = change.set;
+        }
+      } else if (sameBlock(onDisk, change.cleared)) {
+        delete mine[surface];
+      }
+    }
+    if (Object.keys(mine).length) {
+      all[scope] = mine;
+    } else {
+      delete all[scope];
+    }
+    current.billing = all;
+  });
 }
 
 // `background` is for hooks: they skip calls a recorded refusal still covers.
@@ -176,6 +208,16 @@ async function getRuntime({ background = false } = {}) {
   const dataDir = await fallbackDataDir(cwd);
   const configResult = await loadConfig(cwd, dataDir);
   const state = await readState(dataDir);
+  const scope = billingScope(configResult.config);
+  // A hook reports a refusal once, not per call: later calls are skipped
+  // silently. A command reports it as its error instead.
+  const reportRefusal = (refusal) => {
+    if (!background) {
+      return;
+    }
+    process.stderr.write(`[hydradb] ${refusal.message}\n`);
+    pendingWrites.push(appendDebugLog(dataDir, configResult.config.debug, "billing-refusal", { code: refusal.code, message: refusal.message }));
+  };
   const client = configResult.configured
     ? new HydraClient({
         baseUrl: configResult.config.apiBaseUrl,
@@ -184,15 +226,14 @@ async function getRuntime({ background = false } = {}) {
         subTenantId: configResult.config.subTenantId,
         requestTimeoutMs: configResult.config.requestTimeoutMs,
         writeTimeoutMs: configResult.config.writeTimeoutMs,
-        billingBlocks: state.billing,
+        billingBlocks: state.billing?.[scope],
         skipWhileBlocked: background,
-        onBillingChange: (blocks, fresh) => {
-          pendingWrites.push(persistBilling(dataDir, blocks).catch(() => {}));
-          if (fresh && background) {
-            // A hook reports a refusal once, not per call: later calls are skipped
-            // silently. A command reports it as its error instead.
-            process.stderr.write(`[hydradb] ${fresh.message}\n`);
-            pendingWrites.push(appendDebugLog(dataDir, configResult.config.debug, "billing-refusal", fresh));
+        onBillingChange: (_blocks, fresh, change) => {
+          if (change) {
+            pendingWrites.push(persistBillingChange(dataDir, scope, change).catch(() => {}));
+          }
+          if (fresh) {
+            reportRefusal(fresh);
           }
         }
       })
@@ -202,6 +243,7 @@ async function getRuntime({ background = false } = {}) {
     cwd,
     dataDir,
     configResult,
+    reportRefusal,
     state,
     client
   };
@@ -325,7 +367,7 @@ function assertIngestAccepted(result, label) {
   // text. It is a plan refusal (never retried), but for this item only.
   const refused = result && Array.isArray(result.refused) ? result.refused : [];
   if (refused.length) {
-    throw new HydraBillingError({ code: "PLAN_LIMITED", message: refused[0].message, resetsAt: null });
+    throw new HydraBillingError({ code: "PLAN_LIMITED", message: refused[0].message, resetsAt: null, perItem: true });
   }
   const failedIds = result && Array.isArray(result.failedIds) ? result.failedIds : [];
   if (failedIds.length) {
@@ -401,7 +443,7 @@ function queuePendingCapture(session, capture) {
  * @param configResult object - the resolved plugin configuration
  * @param session object - the per-session state record whose queue drains
  */
-async function flushPendingCaptures({ client, configResult, session }) {
+async function flushPendingCaptures({ client, configResult, session, reportRefusal = () => {} }) {
   if (!Array.isArray(session.pendingCaptures) || !session.pendingCaptures.length) {
     return;
   }
@@ -417,6 +459,11 @@ async function flushPendingCaptures({ client, configResult, session }) {
       // A turn refused for want of a plan is dropped: retrying it never helps.
       // The session keeps its turns locally either way.
       if (error instanceof HydraBillingError && error.resetsAt == null) {
+        // A refused item is reported once, here, as it is dropped. A workspace
+        // refusal was reported when it was recorded; a skipped call adds nothing.
+        if (error.perItem) {
+          reportRefusal(error);
+        }
         continue;
       }
       // Keep the turn queued so a transient failure retries on a later stop; the
@@ -470,14 +517,24 @@ async function handleSessionStart() {
 // otherwise upload an older version of a file last, or delete chunks another sync just uploaded.
 async function syncFromState(runtime, options = {}) {
   const state = await readState(runtime.dataDir);
-  const summary = await syncWorkspace({
-    client: runtime.client,
-    config: runtime.configResult.config,
-    projectRoot: runtime.configResult.projectRoot,
-    workspaceName: runtime.configResult.workspaceName,
-    state,
-    ...options
-  });
+  let summary;
+  try {
+    summary = await syncWorkspace({
+      client: runtime.client,
+      config: runtime.configResult.config,
+      projectRoot: runtime.configResult.projectRoot,
+      workspaceName: runtime.configResult.workspaceName,
+      state,
+      ...options
+    });
+  } catch (error) {
+    // A billing refusal stopped the sync after the state recorded what earlier
+    // batches got back; keep that, so those files are not sent again.
+    if (error instanceof HydraBillingError) {
+      await writeState(runtime.dataDir, state);
+    }
+    throw error;
+  }
   await writeState(runtime.dataDir, state, { removedFilePaths: removedPaths(summary) });
   return summary;
 }
@@ -749,7 +806,7 @@ async function handleStop() {
 
   try {
     if (capturesTurn) {
-      await flushPendingCaptures({ client, configResult, session });
+      await flushPendingCaptures({ client, configResult, session, reportRefusal: runtime.reportRefusal });
     }
 
     if (
@@ -758,8 +815,13 @@ async function handleStop() {
     ) {
       await autoUpsertSession({ client, configResult, sessionId, session });
     }
-  } catch {
-    // keep the remaining pending captures so the next stop retries them
+  } catch (error) {
+    // keep the remaining pending captures so the next stop retries them. A
+    // session save refused item by item is reported once; the next stop saves
+    // a longer transcript, which is a new item.
+    if (error instanceof HydraBillingError && error.perItem) {
+      runtime.reportRefusal(error);
+    }
   }
 
   await writeState(dataDir, state);

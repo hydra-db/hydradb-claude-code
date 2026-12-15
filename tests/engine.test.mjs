@@ -981,10 +981,12 @@ async function billingServer(answer) {
     req.on("end", () => {
       const route = /ingest/.test(req.url) ? "ingest" : /query/.test(req.url) ? "query" : "other";
       calls[route] += 1;
-      const ids = [...new Set([...Buffer.concat(chunks).toString("utf8").matchAll(/(?:claude-turn|manual-memory):[\w.:-]+/g)].map((m) => m[0]))];
-      const [status, body] = answer(route, ids);
-      res.writeHead(status, { "content-type": "application/json" });
-      res.end(JSON.stringify(body));
+      const ids = [...new Set([...Buffer.concat(chunks).toString("utf8").matchAll(/(?:claude-turn|claude-session|manual-memory):[\w.:-]+/g)].map((m) => m[0]))];
+      const [status, body, delayMs = 0] = answer(route, ids, req);
+      setTimeout(() => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify(body));
+      }, delayMs);
     });
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -1096,7 +1098,7 @@ test("a capture refused with 402 PLAN_LIMITED is dropped, and later hooks stop c
     assert.equal(first.stderr.trim(), `[hydradb] ${PLAN_MESSAGE}`);
     const state = JSON.parse(fs.readFileSync(path.join(dataDir, "state.json"), "utf8"));
     assert.deepEqual(state.sessions.s.pendingCaptures, [], "the refused turn is not queued for retry");
-    assert.equal(state.billing.write.code, "PLAN_LIMITED");
+    assert.equal(Object.values(state.billing)[0].write.code, "PLAN_LIMITED");
 
     const second = await turn(2);
     assert.equal(second.code, 0);
@@ -1288,4 +1290,142 @@ test("a file sync refused with 402 PLAN_LIMITED keeps the edit queued and the ne
   } finally {
     api.close();
   }
+});
+
+// ---- review follow-ups (PR #35) -------------------------------------------------------------
+
+const OK_QUERY = [200, { success: true, data: { chunks: [] }, meta: {} }];
+const okIngest = (ids) => [200, { success: true, data: { success: true, results: ids.map((id) => ({ id, status: "queued" })) }, meta: {} }];
+const itemRefused = (ids) => [200, { success: false, data: { success: false, results: ids.map((id) => ({ id, status: "failed", error: ITEM_TEXT, error_code: "PLAN_LIMITED" })) }, meta: {} }];
+const readState = (dataDir) => JSON.parse(fs.readFileSync(path.join(dataDir, "state.json"), "utf8"));
+
+test("a recall that succeeds next to one refused for the daily limit does not clear that refusal", async () => {
+  const { createHydraWrapper } = await wrapperModule();
+  const resetsAt = new Date(Date.now() + 3600_000).toISOString().replace(/\.\d+Z$/, "Z");
+  let calls = 0;
+  const wrapper = createHydraWrapper({
+    apiKey: "test-api-key-billing",
+    tenantId: "db",
+    baseUrl: "http://127.0.0.1:9",
+    skipWhileBlocked: true,
+    fetch: async () => {
+      calls += 1;
+      if (calls === 1) {
+        return jsonResponse(402, dailyReads(resetsAt));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return jsonResponse(200, { success: true, data: { chunks: [] }, meta: {} });
+    }
+  });
+  const settled = await Promise.allSettled([wrapper.context.query({ query: "memory" }), wrapper.context.query({ query: "knowledge" })]);
+  assert.deepEqual(settled.map((entry) => entry.status), ["rejected", "fulfilled"]);
+  assert.equal(wrapper.billingBlock("read")?.code, "DAILY_READ_LIMIT", "the sibling's success leaves the refusal in place");
+});
+
+test("an automatic save refused item by item reports the server's text once, as a turn or a session", async () => {
+  const api = await billingServer((route, ids) => (route === "query" ? OK_QUERY : itemRefused(ids)));
+  try {
+    for (const captureMode of ["turn", "session-upsert"]) {
+      const dataDir = tempDir(`item-report-${captureMode}`);
+      const workspace = tempDir(`item-report-ws-${captureMode}`);
+      const env = { HYDRADB_API_KEY: "test-key", HYDRADB_DATABASE: "test-db", HYDRADB_BASE_URL: api.url, HYDRADB_CAPTURE_MODE: captureMode, CLAUDE_PLUGIN_DATA: dataDir };
+      await runHook("user-prompt-submit", { env, cwd: workspace, stdin: JSON.stringify({ session_id: "s", prompt: "which queue does the orders service read from?" }) });
+      const stop = await runHook("stop", { env, cwd: workspace, stdin: JSON.stringify({ session_id: "s", last_assistant_message: "The orders service reads from the orders queue." }) });
+      assert.equal(stop.code, 0);
+      assert.equal(stop.stderr, `[hydradb] ${ITEM_TEXT}\n`, `${captureMode}: the refusal is reported once`);
+      assert.equal(readState(dataDir).billing, undefined, `${captureMode}: the workspace is not blocked`);
+    }
+  } finally {
+    api.close();
+  }
+});
+
+test("a refusal for one workspace does not stop saves for another that shares the data folder", async () => {
+  const api = await billingServer((route, ids, req) =>
+    route === "query" ? OK_QUERY : /refused-key/.test(req.headers.authorization || "") ? [402, PLAN_LIMITED] : okIngest(ids)
+  );
+  const dataDir = tempDir("two-workspaces-data");
+  const turn = async (key, n) => {
+    const workspace = tempDir(`two-workspaces-${key}`);
+    const env = { HYDRADB_API_KEY: key, HYDRADB_DATABASE: "test-db", HYDRADB_BASE_URL: api.url, HYDRADB_CAPTURE_MODE: "turn", CLAUDE_PLUGIN_DATA: dataDir };
+    await runHook("user-prompt-submit", { env, cwd: workspace, stdin: JSON.stringify({ session_id: `s-${n}`, prompt: `which queue does service ${n} read from?` }) });
+    return runHook("stop", { env, cwd: workspace, stdin: JSON.stringify({ session_id: `s-${n}`, last_assistant_message: `Service ${n} reads from queue ${n}.` }) });
+  };
+  try {
+    await turn("refused-key", 1);
+    assert.equal(api.calls.ingest, 1);
+    await turn("paid-key", 2);
+    assert.equal(api.calls.ingest, 2, "the paid workspace still saves");
+    await turn("refused-key", 3);
+    assert.equal(api.calls.ingest, 2, "the refused workspace still does not");
+    const raw = fs.readFileSync(path.join(dataDir, "state.json"), "utf8");
+    assert.ok(!raw.includes("refused-key") && !raw.includes("paid-key"), "no key is written to state.json");
+  } finally {
+    api.close();
+  }
+});
+
+test("refusals recorded by overlapping hooks are both kept", async () => {
+  const resetsAt = new Date(Date.now() + 3600_000).toISOString().replace(/\.\d+Z$/, "Z");
+  let refuse = false;
+  const api = await billingServer((route) => {
+    if (!refuse) return OK_QUERY;
+    return route === "query" ? [402, dailyReads(resetsAt), 400] : [402, PLAN_LIMITED, 400];
+  });
+  const dataDir = tempDir("overlap-data");
+  const workspace = tempDir("overlap-ws");
+  const env = { HYDRADB_API_KEY: "test-key", HYDRADB_DATABASE: "test-db", HYDRADB_BASE_URL: api.url, HYDRADB_CAPTURE_MODE: "turn", CLAUDE_PLUGIN_DATA: dataDir };
+  try {
+    await runHook("user-prompt-submit", { env, cwd: workspace, stdin: JSON.stringify({ session_id: "one", prompt: "which queue does the orders service read from?" }) });
+    refuse = true;
+    // Both start from a state with no refusal; one gets a read refusal, the other a write one.
+    await Promise.all([
+      runHook("user-prompt-submit", { env, cwd: workspace, stdin: JSON.stringify({ session_id: "two", prompt: "and which one does billing read from?" }) }),
+      runHook("stop", { env, cwd: workspace, stdin: JSON.stringify({ session_id: "one", last_assistant_message: "The orders service reads from the orders queue." }) })
+    ]);
+    const blocks = Object.values(readState(dataDir).billing)[0];
+    assert.equal(blocks.read?.code, "DAILY_READ_LIMIT");
+    assert.equal(blocks.write?.code, "PLAN_LIMITED");
+  } finally {
+    api.close();
+  }
+});
+
+test("a 402 in a later batch keeps what earlier batches got back, so a refused file is not sent again", async () => {
+  const { syncWorkspace } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/workspace-sync.mjs")).href);
+  const { HydraBillingError, planRefusal } = await wrapperModule();
+  const project = tempDir("later-402");
+  const names = ["a-big.md", "b.md", "c.md", "d.md", "e.md", "f.md"];
+  for (const name of names) fs.writeFileSync(path.join(project, name), `# ${name}\n\ntext of ${name}\n`);
+  const state = { files: {}, sessions: {}, lastSessionId: "", lastRecall: null };
+  const sent = [];
+  let batches = 0;
+  let refuseAll = true;
+  const client = {
+    tenantId: "db",
+    subTenantId: "",
+    addMemories: async () => ({ acceptedIds: [], failedIds: [] }),
+    uploadKnowledge: async (batch) => {
+      batches += 1;
+      if (refuseAll && batches === 2) throw new HydraBillingError(planRefusal());
+      sent.push(...batch.map((item) => item.title));
+      const refused = batch.filter((item) => /big/.test(item.title)).map((item) => item.id);
+      return { acceptedIds: batch.map((item) => item.id).filter((id) => !refused.includes(id)), failedIds: refused, refused: refused.map((id) => ({ id, message: ITEM_TEXT })) };
+    },
+    deleteKnowledge: async (ids) => ({ deletedIds: ids, failedIds: [] }),
+    deleteMemories: async (ids) => ({ deletedIds: ids, failedIds: [] })
+  };
+  const config = {
+    includeGlobs: ["**/*.md"], excludeGlobs: [], maxFileSizeBytes: 1e6, maxFilesPerSync: 10, maxMemoryCharsPerChunk: 1e6,
+    maxMemoryChunksPerFile: 1, ingestionMode: "knowledge", writeTimeoutMs: 15000, userName: "", workspaceMemoryCustomInstructions: ""
+  };
+  await assert.rejects(syncWorkspace({ client, config, projectRoot: project, workspaceName: "later-402", state }), HydraBillingError);
+  assert.equal(sent.length, 5);
+  assert.equal(Object.keys(state.files).length, 4, "the files the first batch stored are recorded");
+  assert.ok(state.refusedFiles?.[path.join(project, "a-big.md")], "the refused file is remembered");
+
+  refuseAll = false;
+  sent.length = 0;
+  await syncWorkspace({ client, config, projectRoot: project, workspaceName: "later-402", state });
+  assert.deepEqual(sent, ["f.md"], "only the file the 402 stopped is sent again");
 });

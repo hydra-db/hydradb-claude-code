@@ -44,6 +44,8 @@ export class HydraBillingError extends HydraWrapperError {
     this.upgradeUrl = refusal.upgradeUrl;
     this.resetsAt = refusal.resetsAt;
     this.skipped = skipped;
+    // One item of a batch the API otherwise answered: the workspace is not refused.
+    this.perItem = Boolean(refusal.perItem);
   }
 }
 
@@ -400,9 +402,12 @@ export function createHydraWrapper({
   const refusedHere = new Set();
   const blocks = { ...(billingBlocks && typeof billingBlocks === "object" ? billingBlocks : {}) };
 
-  function billingChanged(fresh) {
+  // `change` says exactly what moved, so a caller keeping the refusals can apply
+  // it alone: { surfaces, set: block } or { surfaces, cleared: the block this
+  // call saw when it started }.
+  function billingChanged(fresh, change) {
     try {
-      onBillingChange?.({ ...blocks }, fresh);
+      onBillingChange?.({ ...blocks }, fresh, change);
     } catch {
       // Keeping the refusal is best effort; the call's outcome stands.
     }
@@ -422,7 +427,7 @@ export function createHydraWrapper({
       blocks[name] = block;
       refusedHere.add(name);
     }
-    billingChanged(fresh ? block : null);
+    billingChanged(fresh ? block : null, { surfaces, set: block });
   }
 
   async function call(label, timeoutMs, invoke, surface = "read") {
@@ -449,9 +454,12 @@ export function createHydraWrapper({
       }
       throw translated;
     }
-    if (blocks[surface]) {
+    // Clear only the refusal this call saw when it started: a sibling call in
+    // flight (memory and knowledge recall run together) may have just recorded
+    // a newer one, which a success here says nothing about.
+    if (held && blocks[surface] === held) {
       delete blocks[surface];
-      billingChanged(null);
+      billingChanged(null, { surfaces: [surface], cleared: held });
     }
     return result;
   }
