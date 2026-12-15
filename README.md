@@ -4,6 +4,16 @@ Secure HydraDB automation for [Claude Code](https://docs.anthropic.com/en/docs/c
 
 The plugin gives Claude Code persistent, cross-session memory powered by [HydraDB](https://hydradb.com). It hooks into the Claude Code lifecycle to automatically recall relevant context at prompt time, sync workspace documentation into HydraDB, and capture conversation content as durable memories.
 
+## Set up with a coding agent
+
+The fastest way to set up HydraDB, with no account or API key first. Tell Claude Code, Codex, Cursor or another coding agent:
+
+```text
+Set up HydraDB in this project by following https://docs.hydradb.com/get-started/prompt.md
+```
+
+Or run the setup tool yourself with `npx -y @hydradb/setup@latest login`, then `npx -y @hydradb/setup@latest init --agent claude-code` (or `codex`, `cursor`, `vscode`, `gemini`, `generic`). It signs you up or in through the browser, creates a database and a key for the project, and connects your agent. For Claude Code it installs this plugin.
+
 ## Features
 
 - **Automatic recall** — injects relevant memories and knowledge into Claude's context on every prompt
