@@ -1060,14 +1060,14 @@ test("a daily limit pauses background calls until resets_at, then they run again
     calls += 1;
     return jsonResponse(200, { success: true, data: { chunks: [] }, meta: {} });
   };
-  const next = createHydraWrapper({ apiKey: "k", tenantId: "db", baseUrl: "http://127.0.0.1:9", skipWhileBlocked: true, billingBlocks: kept, fetch: ok });
+  const next = createHydraWrapper({ apiKey: "test-api-key-billing", tenantId: "db", baseUrl: "http://127.0.0.1:9", skipWhileBlocked: true, billingBlocks: kept, fetch: ok });
   await assert.rejects(next.context.query({ query: "q" }), (caught) => caught.skipped === true);
   assert.equal(calls, 1, "no call before resets_at");
 
   const past = { read: { ...kept.read, until: new Date(Date.now() - 1000).toISOString() } };
   let cleared;
   const later = createHydraWrapper({
-    apiKey: "k",
+    apiKey: "test-api-key-billing",
     tenantId: "db",
     baseUrl: "http://127.0.0.1:9",
     skipWhileBlocked: true,
@@ -1428,4 +1428,58 @@ test("a 402 in a later batch keeps what earlier batches got back, so a refused f
   sent.length = 0;
   await syncWorkspace({ client, config, projectRoot: project, workspaceName: "later-402", state });
   assert.deepEqual(sent, ["f.md"], "only the file the 402 stopped is sent again");
+});
+
+test("a 402 after a file shrank or changed target queues its superseded chunks, and they are deleted after", async () => {
+  const { syncWorkspace } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/workspace-sync.mjs")).href);
+  const { HydraBillingError, planRefusal } = await wrapperModule();
+  const project = tempDir("superseded");
+  const block = (n) => `block number ${n} of the text...`;
+  // 30-character blocks under a 40-character chunk limit: one chunk per block.
+  fs.writeFileSync(path.join(project, "shrunk.md"), [1, 2].map(block).join("\n\n"));
+  fs.writeFileSync(path.join(project, "moved.md"), block(1));
+  fs.writeFileSync(path.join(project, "kb.md"), [1, 2, 3, 4, 5].map(block).join("\n\n"));
+  const state = {
+    files: {
+      [path.join(project, "shrunk.md")]: { digest: "old", relPath: "shrunk.md", target: "memory", chunkCount: 3 },
+      [path.join(project, "moved.md")]: { digest: "old", relPath: "moved.md", target: "knowledge", chunkCount: 1 }
+    },
+    sessions: {},
+    lastSessionId: "",
+    lastRecall: null
+  };
+  const sentMemory = [];
+  const deleted = { memory: [], knowledge: [] };
+  let refuse = true;
+  const client = {
+    tenantId: "db",
+    subTenantId: "",
+    addMemories: async (batch) => {
+      sentMemory.push(...batch.map((item) => item.source_id));
+      return { acceptedIds: batch.map((item) => item.source_id), failedIds: [] };
+    },
+    uploadKnowledge: async (batch) => {
+      if (refuse) throw new HydraBillingError(planRefusal());
+      return { acceptedIds: batch.map((item) => item.id), failedIds: [] };
+    },
+    deleteKnowledge: async (ids) => (deleted.knowledge.push(...ids), { deletedIds: ids, failedIds: [] }),
+    deleteMemories: async (ids) => (deleted.memory.push(...ids), { deletedIds: ids, failedIds: [] })
+  };
+  const config = {
+    includeGlobs: ["**/*.md"], excludeGlobs: [], maxFileSizeBytes: 1e6, maxFilesPerSync: 10, maxMemoryCharsPerChunk: 40,
+    maxMemoryChunksPerFile: 3, ingestionMode: "hybrid", writeTimeoutMs: 15000, userName: "", workspaceMemoryCustomInstructions: ""
+  };
+  await assert.rejects(syncWorkspace({ client, config, projectRoot: project, workspaceName: "superseded", state }), HydraBillingError);
+  const shrunkBase = sentMemory.find((id) => id.endsWith(":chunk:1")).replace(/:chunk:1$/, "");
+  const movedId = sentMemory.find((id) => !id.includes(":chunk:"));
+  assert.equal(state.files[path.join(project, "shrunk.md")].chunkCount, 2, "the upload that succeeded is recorded");
+  assert.deepEqual(deleted, { memory: [], knowledge: [] }, "no delete is sent while writes are refused");
+  assert.deepEqual(state.pendingDeletes.memory, [`${shrunkBase}:chunk:3`], "the obsolete third chunk is queued");
+  assert.deepEqual(state.pendingDeletes.knowledge, [movedId], "the knowledge copy of a file now kept as memory is queued");
+
+  refuse = false;
+  await syncWorkspace({ client, config, projectRoot: project, workspaceName: "superseded", state });
+  assert.deepEqual(deleted.memory, [`${shrunkBase}:chunk:3`]);
+  assert.deepEqual(deleted.knowledge, [movedId]);
+  assert.deepEqual(state.pendingDeletes, { memory: [], knowledge: [] });
 });

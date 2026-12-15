@@ -382,6 +382,21 @@ function queuePendingDeletes(state, target, ids) {
 }
 
 /**
+ * List the memory chunk ids of a file's previous record that its new upload no longer stores.
+ * @param previous object - the file's record before this sync, if any
+ * @param file object - the staged file just stored ({ target, chunkCount })
+ * @param projectRoot string - absolute workspace root used to derive ids
+ * @return string[] - memory source ids to delete
+ */
+function supersededMemoryIds(previous, file, projectRoot) {
+  if (previous?.target !== "memory" || !previous.relPath) {
+    return [];
+  }
+  const current = new Set(file.target === "memory" ? memorySourceIds(projectRoot, previous.relPath, file.chunkCount) : []);
+  return memorySourceIds(projectRoot, previous.relPath, previous.chunkCount || 1).filter((id) => !current.has(id));
+}
+
+/**
  * Collect the source ids of every currently tracked file, by target.
  * @param state object - the workspace sync state record
  * @param projectRoot string - absolute workspace root used to derive ids
@@ -738,6 +753,15 @@ export async function syncWorkspace({
         sink.push(...acceptedHere);
       }
       continue;
+    }
+    // The cleanup pass did not run (writes are refused), and the record below
+    // replaces the one that names this file's old chunks: queue the chunks the
+    // new upload superseded now, so a sync after the refusal deletes them.
+    if (billingRefusal) {
+      queuePendingDeletes(state, "memory", supersededMemoryIds(state.files[file.filePath], file, projectRoot));
+      if (state.files[file.filePath]?.target === "knowledge" && file.target !== "knowledge") {
+        queuePendingDeletes(state, "knowledge", [fileSourceId(projectRoot, state.files[file.filePath].relPath)]);
+      }
     }
     state.files[file.filePath] = {
       digest: file.digest,
