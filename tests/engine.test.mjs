@@ -1483,3 +1483,67 @@ test("a 402 after a file shrank or changed target queues its superseded chunks, 
   assert.deepEqual(deleted.knowledge, [movedId]);
   assert.deepEqual(state.pendingDeletes, { memory: [], knowledge: [] });
 });
+
+// A fake API that stores what is ingested and forgets what is deleted, so a test can see what stays searchable.
+async function storingServer() {
+  const http = await import("node:http");
+  const store = new Set();
+  const calls = { ingest: 0, delete: 0 };
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      const ids = [...new Set([...Buffer.concat(chunks).toString("utf8").matchAll(/claude-file:[0-9a-f]+(?::chunk:\d+)?/g)].map((m) => m[0]))];
+      res.writeHead(200, { "content-type": "application/json" });
+      if (req.method === "DELETE") {
+        calls.delete += 1;
+        ids.forEach((id) => store.delete(id));
+        res.end(JSON.stringify({ success: true, data: { success: true, results: ids.map((id) => ({ id, deleted: true })) }, meta: {} }));
+        return;
+      }
+      calls.ingest += 1;
+      ids.forEach((id) => store.add(id));
+      res.end(JSON.stringify({ success: true, data: { success: true, results: ids.map((id) => ({ id, status: "queued" })) }, meta: {} }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return { store, calls, url: `http://127.0.0.1:${server.address().port}`, close: () => server.close() };
+}
+
+test("an edit-hook sync deletes the chunks a shrunk file no longer has; unchanged and grown files delete nothing", async () => {
+  const api = await storingServer();
+  const dataDir = tempDir("shrink-edit-data");
+  const workspace = tempDir("shrink-edit-ws");
+  const file = path.join(workspace, "notes.md");
+  const env = {
+    HYDRADB_API_KEY: "test-key", HYDRADB_DATABASE: "test-db", HYDRADB_BASE_URL: api.url, CLAUDE_PLUGIN_DATA: dataDir,
+    HYDRADB_MAX_MEMORY_CHARS_PER_CHUNK: "600", HYDRADB_MAX_MEMORY_CHUNKS_PER_FILE: "5"
+  };
+  // Each 500-character block is one chunk under a 600-character limit.
+  const edit = async (blocks) => {
+    fs.writeFileSync(file, Array.from({ length: blocks }, (_, n) => `block ${n + 1} ${"x".repeat(490)}`).join("\n\n"));
+    const hook = await runHook("post-tool-use", { env, cwd: workspace, stdin: JSON.stringify({ tool_name: "Write", tool_input: { file_path: file } }) });
+    assert.equal(hook.code, 0, hook.stderr);
+  };
+  const chunkNumbers = () => [...api.store].map((id) => Number(id.split(":chunk:")[1])).sort();
+  try {
+    await edit(3);
+    assert.deepEqual(chunkNumbers(), [1, 2, 3]);
+
+    await edit(2);
+    assert.deepEqual(chunkNumbers(), [1, 2], "the third chunk is no longer searchable");
+    assert.equal(api.calls.delete, 1);
+    assert.deepEqual(readState(dataDir).pendingDeletes, { memory: [], knowledge: [] }, "nothing is left queued");
+
+    const before = { ...api.calls };
+    const hook = await runHook("post-tool-use", { env, cwd: workspace, stdin: JSON.stringify({ tool_name: "Write", tool_input: { file_path: file } }) });
+    assert.equal(hook.code, 0);
+    assert.deepEqual(api.calls, before, "an unchanged file sends nothing");
+
+    await edit(4);
+    assert.deepEqual(chunkNumbers(), [1, 2, 3, 4]);
+    assert.equal(api.calls.delete, 1, "a file that grew deletes nothing");
+  } finally {
+    api.close();
+  }
+});

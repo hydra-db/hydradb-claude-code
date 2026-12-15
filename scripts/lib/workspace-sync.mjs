@@ -603,6 +603,9 @@ export async function syncWorkspace({
     }
   }
 
+  // Ids this sync's cleanup confirmed deleted, so they are not queued again below.
+  const confirmedDeletes = { memory: new Set(), knowledge: new Set() };
+
   if (candidatePaths == null && !billingRefusal) {
     const memoryIdsToDelete = new Set();
     const knowledgeIdsToDelete = [];
@@ -691,6 +694,7 @@ export async function syncWorkspace({
           timeoutMs: config.writeTimeoutMs
         });
         deletedSet = new Set(result?.deletedIds || []);
+        deletedSet.forEach((id) => confirmedDeletes.memory.add(id));
       } catch (error) {
         summary.errors.push(`memory delete failed: ${error.message}`);
       }
@@ -714,6 +718,7 @@ export async function syncWorkspace({
           timeoutMs: config.writeTimeoutMs
         });
         deletedSet = new Set(result?.deletedIds || []);
+        deletedSet.forEach((id) => confirmedDeletes.knowledge.add(id));
       } catch (error) {
         summary.errors.push(`knowledge delete failed: ${error.message}`);
       }
@@ -754,13 +759,21 @@ export async function syncWorkspace({
       }
       continue;
     }
-    // The cleanup pass did not run (writes are refused), and the record below
-    // replaces the one that names this file's old chunks: queue the chunks the
-    // new upload superseded now, so a sync after the refusal deletes them.
-    if (billingRefusal) {
-      queuePendingDeletes(state, "memory", supersededMemoryIds(state.files[file.filePath], file, projectRoot));
-      if (state.files[file.filePath]?.target === "knowledge" && file.target !== "knowledge") {
-        queuePendingDeletes(state, "knowledge", [fileSourceId(projectRoot, state.files[file.filePath].relPath)]);
+    // The record below replaces the only note of this file's old chunks. Queue
+    // the ones the new upload superseded (extra chunks after a shrink, or the old
+    // target's ids) unless the cleanup above already deleted them: an edit-hook
+    // sync has no cleanup pass, a 402 skips it, and a delete there can fail.
+    // The pending-delete drain below sends them, or the first sync after a 402.
+    const previous = state.files[file.filePath];
+    queuePendingDeletes(
+      state,
+      "memory",
+      supersededMemoryIds(previous, file, projectRoot).filter((id) => !confirmedDeletes.memory.has(id))
+    );
+    if (previous?.target === "knowledge" && file.target !== "knowledge") {
+      const knowledgeId = fileSourceId(projectRoot, previous.relPath);
+      if (!confirmedDeletes.knowledge.has(knowledgeId)) {
+        queuePendingDeletes(state, "knowledge", [knowledgeId]);
       }
     }
     state.files[file.filePath] = {
