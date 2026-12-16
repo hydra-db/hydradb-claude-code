@@ -334,10 +334,11 @@ export function classifyIngestion(requestedIds, data = {}) {
   // stays failed for retry rather than being counted as stored.
   const confirmed = new Set(
     results
-      .filter((r) => r && r.id != null && !(r.status === "failed" || r.error || r.error_code))
+      .filter((r) => r && r.id != null && !(r.status === "failed" || r.error || r.error_code) &&
+        (data.success !== false || r.status === "queued"))
       .map((r) => String(r.id))
   );
-  const accepted = data.success === false ? [] : ids.filter((id) => confirmed.has(id));
+  const accepted = ids.filter((id) => confirmed.has(id));
   const acceptedSet = new Set(accepted);
   return {
     acceptedIds: accepted,
