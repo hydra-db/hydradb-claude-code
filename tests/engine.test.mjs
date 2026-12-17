@@ -918,7 +918,9 @@ test("the not-configured message names HYDRADB_DATABASE, not the deprecated name
 const NO_KEY_CHOICE = [
   "No API key configured. Choose one option:",
   "1. Hosted HydraDB (recommended):",
-  "Get an API key: https://dashboard.hydradb.com/keys",
+  "No account: npx -y @hydradb/setup@latest init -y --agent claude-code --claimable",
+  "With an account: get an API key at https://dashboard.hydradb.com/keys",
+  "Then restart Claude Code. No account: setup writes .hydradb-plugin.local.json, which this plugin reads. With a key: set HYDRADB_API_KEY and HYDRADB_DATABASE, or add .hydradb-plugin.json to the workspace.",
   "2. Local dev mode (free, no account):",
   'pip install "selfgraph[mcp]" && selfgraph install'
 ];
@@ -965,11 +967,9 @@ test("with an API key but no database, the short not-configured message stays", 
   assert.equal(JSON.parse(doctorJson.stdout).nextSteps, undefined);
 });
 
-test("the instant hosted setup, once set, is the first hosted step", async () => {
+test("the no-key choice names no later migration command", async () => {
   const { noApiKeyMessage } = await import(pathToFileURL(path.join(ROOT, "scripts", "lib", "config.mjs")).href);
-  assert.doesNotMatch(noApiKeyMessage(), /no sign-up/);
-  const lines = noApiKeyMessage("hydradb claim").split("\n");
-  assert.equal(lines[lines.indexOf("1. Hosted HydraDB (recommended):") + 1], "   Start now, no sign-up: hydradb claim");
+  assert.doesNotMatch(noApiKeyMessage(), /A later release/);
 });
 
 // ---- bootstrap ---------------------------------------------------------------------------
