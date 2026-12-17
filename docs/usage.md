@@ -159,6 +159,14 @@ These can also be set with:
 - `HYDRADB_REQUEST_TIMEOUT_MS`
 - `HYDRADB_WRITE_TIMEOUT_MS`
 
+### When the workspace needs a plan or hits a daily limit
+
+If HydraDB refuses a call because the workspace needs a paid plan, the hooks say so once ("Your HydraDB workspace is read-only until you add a plan: <link>") and stop sending writes. Recall keeps working while the workspace can still read. Turns refused this way are not queued for retry; edited files stay queued and sync after the workspace pays. The hooks check again once an hour, and any command you run checks at once.
+
+If the starter credit cannot pay for one item (a turn, a note or a file), only that item is refused, with the server's own reason. It is not sent again (a file is tried again once it changes), and other items keep syncing.
+
+If a daily limit is reached, the hooks say so once ("Daily reads limit reached (100/100); resets at ...") and pause those calls until the time given. The state is kept in the plugin's `state.json`, so separate hook runs share it.
+
 ## 5. What gets synced from the workspace
 
 By default the plugin syncs only markdown-first workspace context:

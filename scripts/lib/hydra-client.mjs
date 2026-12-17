@@ -1,4 +1,4 @@
-import { createHydraWrapper, classifyIngestion } from "./hydra/index.mjs";
+import { createHydraWrapper, classifyIngestion, HydraBillingError } from "./hydra/index.mjs";
 import { chunkCutMarker, redactSecrets, truncateMarked, unwrapAppKnowledgeEnvelope } from "./sanitize.mjs";
 
 const DEFAULT_API_BASE = "https://api.hydradb.com";
@@ -389,7 +389,11 @@ export class HydraClient {
     // Test seams only (never set in production): inject a capturing fetch or a
     // spy SDK client so wire-level tests need no network. Forwarded verbatim.
     fetch: fetchImpl,
-    sdkClient
+    sdkClient,
+    // Billing refusals kept between hook runs (see createHydraWrapper).
+    billingBlocks,
+    onBillingChange,
+    skipWhileBlocked
   } = {}) {
     // Kept as public fields: plugin code duck-types tenantId/subTenantId
     // (workspace-sync.mjs) and other call sites read them directly.
@@ -406,8 +410,19 @@ export class HydraClient {
       requestTimeoutMs,
       writeTimeoutMs,
       ...(fetchImpl ? { fetch: fetchImpl } : {}),
-      ...(sdkClient ? { sdkClient } : {})
+      ...(sdkClient ? { sdkClient } : {}),
+      billingBlocks,
+      onBillingChange,
+      skipWhileBlocked
     });
+  }
+
+  billingBlock(surface) {
+    return this._hydra.billingBlock(surface);
+  }
+
+  refusedInThisRun(surface) {
+    return this._hydra.refusedInThisRun(surface);
   }
 
   async recallMemories(query, options = {}) {
@@ -551,8 +566,13 @@ export class HydraClient {
   }
 }
 
+// A billing refusal reads once even when memory and knowledge both hit it, and
+// a call skipped because of an earlier refusal adds nothing: that refusal was
+// already reported.
 export function combineRecallErrors(results) {
-  return results
+  const messages = results
     .filter((entry) => entry.status === "rejected")
+    .filter((entry) => !(entry.reason instanceof HydraBillingError && entry.reason.skipped))
     .map((entry) => coerceErrorMessage(entry.reason));
+  return [...new Set(messages)];
 }

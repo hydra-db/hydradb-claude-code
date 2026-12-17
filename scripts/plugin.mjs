@@ -13,6 +13,7 @@ import {
   DEFAULT_MEMORY_CAPTURE_INSTRUCTIONS,
   HydraClient
 } from "./lib/hydra-client.mjs";
+import { HydraBillingError } from "./lib/hydra/index.mjs";
 import { redactSecrets, wasRedacted } from "./lib/sanitize.mjs";
 import {
   addPendingSyncPaths,
@@ -20,6 +21,7 @@ import {
   readState,
   selectSession,
   takePendingSyncPaths,
+  updateState,
   withWorkspaceSyncLock,
   writeState
 } from "./lib/state.mjs";
@@ -157,11 +159,65 @@ function digest(value) {
   return crypto.createHash("sha256").update(value).digest("hex");
 }
 
-async function getRuntime() {
+// State writes started by a billing refusal; main waits for them before exiting.
+const pendingWrites = [];
+
+// Projects with different credentials share one data folder, so refusals are
+// kept per API endpoint, database and key. The key is only ever hashed.
+function billingScope(config) {
+  const baseUrl = String(config.apiBaseUrl || "").replace(/\/+$/g, "");
+  return digest(`${baseUrl}\n${config.tenantId || ""}\n${digest(String(config.apiKey || ""))}`).slice(0, 32);
+}
+
+function sameBlock(a, b) {
+  return Boolean(a && b) && a.code === b.code && a.since === b.since;
+}
+
+// Keep a workspace's billing refusals in state.json, so the next hook (a new
+// process) does not call the API again before the refusal can have changed.
+// Only the surfaces this change names move, under the state lock, against what
+// is on disk now: a set keeps a newer refusal another hook recorded, and a
+// clear removes only the refusal the clearing call saw.
+async function persistBillingChange(dataDir, scope, change) {
+  await updateState(dataDir, (current) => {
+    const all = current.billing && typeof current.billing === "object" && !Array.isArray(current.billing) ? { ...current.billing } : {};
+    const mine = { ...(all[scope] || {}) };
+    for (const surface of change.surfaces) {
+      const onDisk = mine[surface];
+      if (change.set) {
+        if (!onDisk || !(Date.parse(onDisk.since) > Date.parse(change.set.since))) {
+          mine[surface] = change.set;
+        }
+      } else if (sameBlock(onDisk, change.cleared)) {
+        delete mine[surface];
+      }
+    }
+    if (Object.keys(mine).length) {
+      all[scope] = mine;
+    } else {
+      delete all[scope];
+    }
+    current.billing = all;
+  });
+}
+
+// `background` is for hooks: they skip calls a recorded refusal still covers.
+// Commands the user runs always call, so paying shows up at once.
+async function getRuntime({ background = false } = {}) {
   const cwd = process.cwd();
   const dataDir = await fallbackDataDir(cwd);
   const configResult = await loadConfig(cwd, dataDir);
   const state = await readState(dataDir);
+  const scope = billingScope(configResult.config);
+  // A hook reports a refusal once, not per call: later calls are skipped
+  // silently. A command reports it as its error instead.
+  const reportRefusal = (refusal) => {
+    if (!background) {
+      return;
+    }
+    process.stderr.write(`[hydradb] ${refusal.message}\n`);
+    pendingWrites.push(appendDebugLog(dataDir, configResult.config.debug, "billing-refusal", { code: refusal.code, message: refusal.message }));
+  };
   const client = configResult.configured
     ? new HydraClient({
         baseUrl: configResult.config.apiBaseUrl,
@@ -169,7 +225,17 @@ async function getRuntime() {
         tenantId: configResult.config.tenantId,
         subTenantId: configResult.config.subTenantId,
         requestTimeoutMs: configResult.config.requestTimeoutMs,
-        writeTimeoutMs: configResult.config.writeTimeoutMs
+        writeTimeoutMs: configResult.config.writeTimeoutMs,
+        billingBlocks: state.billing?.[scope],
+        skipWhileBlocked: background,
+        onBillingChange: (_blocks, fresh, change) => {
+          if (change) {
+            pendingWrites.push(persistBillingChange(dataDir, scope, change).catch(() => {}));
+          }
+          if (fresh) {
+            reportRefusal(fresh);
+          }
+        }
       })
     : null;
 
@@ -177,6 +243,7 @@ async function getRuntime() {
     cwd,
     dataDir,
     configResult,
+    reportRefusal,
     state,
     client
   };
@@ -256,6 +323,7 @@ async function performRecall(client, config, query) {
   }
 
   const settled = await Promise.allSettled(tasks);
+  const billing = settled.find((entry) => entry.status === "rejected" && entry.reason instanceof HydraBillingError);
   let nextIndex = 0;
 
   const memory =
@@ -283,7 +351,9 @@ async function performRecall(client, config, query) {
       knowledge.status === "fulfilled"
         ? knowledge.value
         : { chunks: [], queryPaths: [], graphContext: {}, additionalContext: {} },
-    errors: combineRecallErrors([memory, knowledge])
+    errors: combineRecallErrors([memory, knowledge]),
+    billingError: billing ? billing.reason : null,
+    allFailed: settled.every((entry) => entry.status === "rejected")
   };
 }
 
@@ -293,6 +363,12 @@ async function performRecall(client, config, query) {
  * @param label string - short description used in the thrown message
  */
 function assertIngestAccepted(result, label) {
+  // An item the starter credit could not pay for fails with the server's own
+  // text. It is a plan refusal (never retried), but for this item only.
+  const refused = result && Array.isArray(result.refused) ? result.refused : [];
+  if (refused.length) {
+    throw new HydraBillingError({ code: "PLAN_LIMITED", message: refused[0].message, resetsAt: null, perItem: true });
+  }
   const failedIds = result && Array.isArray(result.failedIds) ? result.failedIds : [];
   if (failedIds.length) {
     throw new Error(`${label}: ${failedIds.length} item(s) not accepted`);
@@ -367,7 +443,7 @@ function queuePendingCapture(session, capture) {
  * @param configResult object - the resolved plugin configuration
  * @param session object - the per-session state record whose queue drains
  */
-async function flushPendingCaptures({ client, configResult, session }) {
+async function flushPendingCaptures({ client, configResult, session, reportRefusal = () => {} }) {
   if (!Array.isArray(session.pendingCaptures) || !session.pendingCaptures.length) {
     return;
   }
@@ -379,7 +455,17 @@ async function flushPendingCaptures({ client, configResult, session }) {
         session.lastCaptureHash = pending.captureHash;
         session.lastCaptureUpdatedAt = new Date().toISOString();
       }
-    } catch {
+    } catch (error) {
+      // A turn refused for want of a plan is dropped: retrying it never helps.
+      // The session keeps its turns locally either way.
+      if (error instanceof HydraBillingError && error.resetsAt == null) {
+        // A refused item is reported once, here, as it is dropped. A workspace
+        // refusal was reported when it was recorded; a skipped call adds nothing.
+        if (error.perItem) {
+          reportRefusal(error);
+        }
+        continue;
+      }
       // Keep the turn queued so a transient failure retries on a later stop; the
       // queue is bounded by MAX_PENDING_CAPTURES, which evicts the oldest turns.
       remaining.push(pending);
@@ -435,14 +521,24 @@ async function handleSessionStart() {
 // otherwise upload an older version of a file last, or delete chunks another sync just uploaded.
 async function syncFromState(runtime, options = {}) {
   const state = await readState(runtime.dataDir);
-  const summary = await syncWorkspace({
-    client: runtime.client,
-    config: runtime.configResult.config,
-    projectRoot: runtime.configResult.projectRoot,
-    workspaceName: runtime.configResult.workspaceName,
-    state,
-    ...options
-  });
+  let summary;
+  try {
+    summary = await syncWorkspace({
+      client: runtime.client,
+      config: runtime.configResult.config,
+      projectRoot: runtime.configResult.projectRoot,
+      workspaceName: runtime.configResult.workspaceName,
+      state,
+      ...options
+    });
+  } catch (error) {
+    // A billing refusal stopped the sync after the state recorded what earlier
+    // batches got back; keep that, so those files are not sent again.
+    if (error instanceof HydraBillingError) {
+      await writeState(runtime.dataDir, state);
+    }
+    throw error;
+  }
   await writeState(runtime.dataDir, state, { removedFilePaths: removedPaths(summary) });
   return summary;
 }
@@ -496,25 +592,34 @@ async function syncWorkspaceLocked(runtime, options = {}, lockOptions = {}) {
 // A hook does not wait long behind another sync: the holder takes queued edits before it lets go.
 const HOOK_SYNC_WAIT_MS = 2000;
 
+// A refused write was reported once when it was refused; a sync hook does not
+// repeat it for every file it could not store.
+function assertSyncCompleteUnlessRefused(client, summary) {
+  if (!client.billingBlock("write")) {
+    assertSyncComplete(summary);
+  }
+}
+
 async function handleSessionSyncHook() {
-  const runtime = await getRuntime();
+  const runtime = await getRuntime({ background: true });
   const { client, configResult } = runtime;
 
-  if (!client || !configResult.config.autoIngest) {
+  if (!client || !configResult.config.autoIngest || client.billingBlock("write")) {
     return;
   }
 
   try {
-    assertSyncComplete(await syncWorkspaceLocked(runtime, {}, { waitMs: HOOK_SYNC_WAIT_MS }));
+    assertSyncCompleteUnlessRefused(client, await syncWorkspaceLocked(runtime, {}, { waitMs: HOOK_SYNC_WAIT_MS }));
   } catch (error) {
     // Another sync is running; the next session start syncs the workspace again.
-    if (!(error instanceof LockBusyError)) throw error;
+    // A billing refusal was reported once when it was refused.
+    if (!(error instanceof LockBusyError || error instanceof HydraBillingError)) throw error;
   }
 }
 
 async function handleUserPromptSubmit() {
   const input = await readStdinJson();
-  const runtime = await getRuntime();
+  const runtime = await getRuntime({ background: true });
   const { client, configResult, state, dataDir } = runtime;
   const session = currentSessionState(state, input.session_id || "unknown");
   const rawPrompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
@@ -634,7 +739,7 @@ async function handleUserPromptSubmit() {
 
 async function handleStop() {
   const input = await readStdinJson();
-  const runtime = await getRuntime();
+  const runtime = await getRuntime({ background: true });
   const { client, configResult, state, dataDir } = runtime;
 
   if (input.stop_hook_active) {
@@ -705,7 +810,7 @@ async function handleStop() {
 
   try {
     if (capturesTurn) {
-      await flushPendingCaptures({ client, configResult, session });
+      await flushPendingCaptures({ client, configResult, session, reportRefusal: runtime.reportRefusal });
     }
 
     if (
@@ -714,8 +819,13 @@ async function handleStop() {
     ) {
       await autoUpsertSession({ client, configResult, sessionId, session });
     }
-  } catch {
-    // keep the remaining pending captures so the next stop retries them
+  } catch (error) {
+    // keep the remaining pending captures so the next stop retries them. A
+    // session save refused item by item is reported once; the next stop saves
+    // a longer transcript, which is a new item.
+    if (error instanceof HydraBillingError && error.perItem) {
+      runtime.reportRefusal(error);
+    }
   }
 
   await writeState(dataDir, state);
@@ -723,7 +833,7 @@ async function handleStop() {
 
 async function handlePostToolUse() {
   const input = await readStdinJson();
-  const runtime = await getRuntime();
+  const runtime = await getRuntime({ background: true });
   const { client, configResult } = runtime;
 
   if (!client || !configResult.config.autoIngest) {
@@ -738,15 +848,19 @@ async function handlePostToolUse() {
   // Queue the edit first. If another sync holds the lock, it syncs the queued edit before it
   // lets go; otherwise this hook syncs it.
   await addPendingSyncPaths(runtime.dataDir, configResult.projectRoot, paths);
+  // While writes are refused the edit stays queued for the first sync after.
+  if (client.billingBlock("write")) {
+    return;
+  }
   try {
     const summary = await withWorkspaceSyncLock(
       runtime.dataDir,
       async () => syncPendingEdits(runtime, { errors: [] }),
       { waitMs: HOOK_SYNC_WAIT_MS }
     );
-    assertSyncComplete(summary);
+    assertSyncCompleteUnlessRefused(client, summary);
   } catch (error) {
-    if (!(error instanceof LockBusyError)) throw error;
+    if (!(error instanceof LockBusyError || error instanceof HydraBillingError)) throw error;
   }
 }
 
@@ -1009,10 +1123,12 @@ async function handleRecall(args, commandName = "recall") {
     throw notConfiguredError(runtime);
   }
 
-  const payload = {
-    query,
-    ...(await performRecall(runtime.client, runtime.configResult.config, query))
-  };
+  const { billingError, allFailed, ...recall } = await performRecall(runtime.client, runtime.configResult.config, query);
+  // Nothing came back because of a billing refusal: fail with its message alone.
+  if (billingError && allFailed) {
+    throw billingError;
+  }
+  const payload = { query, ...recall };
 
   if (jsonMode) {
     emitJson(payload);
@@ -1032,6 +1148,11 @@ async function handleSyncWorkspace(args) {
   }
 
   const summary = await syncWorkspaceLocked(runtime, { force });
+  // A refused write stops the sync; say why once rather than once per file.
+  const refused = runtime.client.refusedInThisRun("write");
+  if (refused) {
+    throw new HydraBillingError(refused);
+  }
 
   if (jsonMode) {
     emitJson(summary);
@@ -1170,4 +1291,4 @@ main()
     process.stderr.write(`${redactSecrets(error.message)}\n`);
     process.exitCode = 1;
   })
-  .finally(exitWhenFlushed);
+  .finally(() => Promise.allSettled(pendingWrites).then(exitWhenFlushed));

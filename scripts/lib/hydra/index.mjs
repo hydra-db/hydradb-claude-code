@@ -31,6 +31,89 @@ export class HydraWrapperError extends Error {
   }
 }
 
+// A billing refusal: the API answered 402 because the workspace needs a plan
+// (PLAN_LIMITED, or the old FREE_PLAN_DEPRECATED) or used a daily allowance
+// (DAILY_READ_LIMIT, DAILY_LIMIT). Retrying never helps: a plan refusal holds
+// until the workspace pays, a daily one until `resetsAt`. `skipped` is true when
+// the call was not sent because an earlier refusal still holds.
+export class HydraBillingError extends HydraWrapperError {
+  constructor(refusal, { skipped = false } = {}) {
+    super(refusal.message);
+    this.name = "HydraBillingError";
+    this.code = refusal.code;
+    this.upgradeUrl = refusal.upgradeUrl;
+    this.resetsAt = refusal.resetsAt;
+    this.skipped = skipped;
+    // One item of a batch the API otherwise answered: the workspace is not refused.
+    this.perItem = Boolean(refusal.perItem);
+  }
+}
+
+export const DEFAULT_UPGRADE_URL = "https://app.hydradb.com/upgrade";
+const PLAN_CODES = new Set(["PLAN_LIMITED", "FREE_PLAN_DEPRECATED"]);
+const DAILY_CODES = new Set(["DAILY_READ_LIMIT", "DAILY_LIMIT"]);
+
+// How long background calls stay off after a plan refusal before one call
+// checks again, so the plugin picks up a paid plan without being restarted.
+export const PLAN_RECHECK_MS = 60 * 60 * 1000;
+
+function pick(source, ...keys) {
+  for (const key of keys) {
+    if (source && typeof source === "object" && source[key] != null && source[key] !== "") {
+      return source[key];
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Read a 402 billing refusal from a status and response body.
+ * @param status number - the HTTP status
+ * @param body object|string - the response body as sent
+ * @return object|null - { code, message, upgradeUrl, resetsAt } or null when it is not one
+ */
+export function parseBillingRefusal(status, body) {
+  if (status !== 402) {
+    return null;
+  }
+  let parsed = body;
+  if (typeof parsed === "string") {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      return null;
+    }
+  }
+  const detail = parsed?.detail && typeof parsed.detail === "object" ? parsed.detail : {};
+  const details = parsed?.error?.details && typeof parsed.error.details === "object" ? parsed.error.details : {};
+  const code = pick(parsed?.error, "code") ?? pick(detail, "error_code", "errorCode");
+  if (!PLAN_CODES.has(code) && !DAILY_CODES.has(code)) {
+    return null;
+  }
+  const field = (...keys) => pick(detail, ...keys) ?? pick(details, ...keys);
+  const upgradeUrl = String(field("upgrade_url", "upgradeUrl") ?? DEFAULT_UPGRADE_URL);
+  if (PLAN_CODES.has(code)) {
+    return planRefusal(code, upgradeUrl);
+  }
+  const resetsAt = String(field("resets_at", "resetsAt") ?? "");
+  const counter = field("counter") ?? "request";
+  return {
+    code,
+    upgradeUrl,
+    resetsAt,
+    message: `Daily ${counter} limit reached (${field("used") ?? "?"}/${field("limit") ?? "?"}); resets at ${resetsAt}`
+  };
+}
+
+export function planRefusal(code = "PLAN_LIMITED", upgradeUrl = DEFAULT_UPGRADE_URL) {
+  return {
+    code,
+    upgradeUrl,
+    resetsAt: null,
+    message: `Your HydraDB workspace is read-only until you add a plan: ${upgradeUrl}`
+  };
+}
+
 function coerceBody(body) {
   if (body == null) {
     return "";
@@ -92,6 +175,10 @@ function translateError(error, label, timeoutMs) {
   }
   if (error instanceof HydraDBError && error.statusCode == null && error.body == null) {
     return new HydraWrapperError(redactSecrets(`${label} failed: ${describeCauses(error) || "no response"}`));
+  }
+  const refusal = error instanceof HydraDBError ? parseBillingRefusal(error.statusCode, error.body) : null;
+  if (refusal) {
+    return new HydraBillingError(refusal);
   }
   if (error instanceof HydraDBError) {
     const status = error.statusCode != null ? ` with ${error.statusCode}` : "";
@@ -217,6 +304,19 @@ function classifyDeletion(requestedIds, envelope, data) {
   return count >= requestedIds.length ? all : none;
 }
 
+// Items the starter credit could not pay for (error_code PLAN_LIMITED in a
+// 200 answer), with the server's own text for each. Retrying such an item never
+// helps, but other items, or a smaller one, may still fit the remaining credit,
+// so this refuses the item and never the workspace.
+function planLimitedItems(data) {
+  if (!Array.isArray(data?.results)) {
+    return [];
+  }
+  return data.results
+    .filter((r) => r && r.id != null && r.error_code === "PLAN_LIMITED")
+    .map((r) => ({ id: String(r.id), message: typeof r.error === "string" && r.error ? r.error : planRefusal().message }));
+}
+
 /**
  * Split requested ids into accepted and failed from the per-item ingest results.
  * @param requestedIds string[] - ids submitted in this batch
@@ -226,7 +326,7 @@ function classifyDeletion(requestedIds, envelope, data) {
 export function classifyIngestion(requestedIds, data = {}) {
   const ids = (requestedIds || []).map((id) => String(id));
   if (!ids.length) {
-    return { acceptedIds: [], failedIds: [] };
+    return { acceptedIds: [], failedIds: [], refused: [] };
   }
   const results = Array.isArray(data.results) ? data.results : [];
   // Accept an id only when a result confirms it without a failure signal; an id
@@ -241,7 +341,9 @@ export function classifyIngestion(requestedIds, data = {}) {
   const acceptedSet = new Set(accepted);
   return {
     acceptedIds: accepted,
-    failedIds: ids.filter((id) => !acceptedSet.has(id))
+    failedIds: ids.filter((id) => !acceptedSet.has(id)),
+    // Failed ids the starter credit could not pay for: never retry these.
+    refused: planLimitedItems(data).filter((item) => ids.includes(item.id))
   };
 }
 
@@ -254,7 +356,15 @@ export function createHydraWrapper({
   writeTimeoutMs = DEFAULT_WRITE_TIMEOUT_MS,
   // Injectable for conformance/HTTP tests; production builds the real client.
   sdkClient,
-  fetch: fetchImpl
+  fetch: fetchImpl,
+  // Billing refusals already recorded, keyed by surface ("read" | "write"), and
+  // a callback told whenever they change, so a caller can keep them between
+  // processes. With skipWhileBlocked, a call whose surface is refused is not
+  // sent until the refusal's `until` passes (background hooks); without it the
+  // call is sent and a success clears the refusal (commands the user runs).
+  billingBlocks,
+  onBillingChange,
+  skipWhileBlocked = false
 } = {}) {
   registerSecret(apiKey);
   const database = tenantId || "";
@@ -287,22 +397,71 @@ export function createHydraWrapper({
   // once with the same reason instead of each waiting for its own connect timeout.
   let unreachable = null;
 
-  async function call(label, timeoutMs, invoke) {
+  // Surfaces refused during this process: its later calls there are not sent
+  // either, so a sync of many batches stops at the first refusal.
+  const refusedHere = new Set();
+  const blocks = { ...(billingBlocks && typeof billingBlocks === "object" ? billingBlocks : {}) };
+
+  // `change` says exactly what moved, so a caller keeping the refusals can apply
+  // it alone: { surfaces, set: block } or { surfaces, cleared: the block this
+  // call saw when it started }.
+  function billingChanged(fresh, change) {
+    try {
+      onBillingChange?.({ ...blocks }, fresh, change);
+    } catch {
+      // Keeping the refusal is best effort; the call's outcome stands.
+    }
+  }
+
+  // A refusal stops calls on the surface it came from. A plan refusal on a read
+  // means nothing at all is allowed, so it stops writes too.
+  function recordRefusal(error, surface) {
+    const now = Date.now();
+    const daily = error.resetsAt != null;
+    const resetsAt = daily ? Date.parse(error.resetsAt) : NaN;
+    const until = new Date(daily && !Number.isNaN(resetsAt) ? resetsAt : now + PLAN_RECHECK_MS).toISOString();
+    const block = { code: error.code, message: error.message, upgradeUrl: error.upgradeUrl, resetsAt: error.resetsAt, until, since: new Date(now).toISOString() };
+    const surfaces = !daily && surface === "read" ? ["read", "write"] : [surface];
+    const fresh = surfaces.some((name) => !blocks[name] || blocks[name].code !== block.code);
+    for (const name of surfaces) {
+      blocks[name] = block;
+      refusedHere.add(name);
+    }
+    billingChanged(fresh ? block : null, { surfaces, set: block });
+  }
+
+  async function call(label, timeoutMs, invoke, surface = "read") {
     if (constructionError) {
       throw translateError(constructionError, label, timeoutMs);
     }
     if (unreachable) {
       throw new HydraWrapperError(`${label} skipped: ${unreachable}`);
     }
+    const held = blocks[surface];
+    if ((skipWhileBlocked || refusedHere.has(surface)) && held && Date.parse(held.until) > Date.now()) {
+      throw new HydraBillingError(held, { skipped: true });
+    }
+    let result;
     try {
-      return await invoke();
+      result = await invoke();
     } catch (error) {
       const translated = translateError(error, label, timeoutMs);
       if (isUnreachable(error)) {
         unreachable = translated.message;
       }
+      if (translated instanceof HydraBillingError) {
+        recordRefusal(translated, surface);
+      }
       throw translated;
     }
+    // Clear only the refusal this call saw when it started: a sibling call in
+    // flight (memory and knowledge recall run together) may have just recorded
+    // a newer one, which a success here says nothing about.
+    if (held && blocks[surface] === held) {
+      delete blocks[surface];
+      billingChanged(null, { surfaces: [surface], cleared: held });
+    }
+    return result;
   }
 
   // Scope every context call to the configured database/collection (canonical).
@@ -357,7 +516,7 @@ export function createHydraWrapper({
       return requireResult(
         "/context/ingest",
         unwrapAndNormalize(
-          await call("/context/ingest", timeoutMs, () => client.context.ingest(request, requestOptions(timeoutMs)))
+          await call("/context/ingest", timeoutMs, () => client.context.ingest(request, requestOptions(timeoutMs)), "write")
         ),
         (data) => "results" in data
       );
@@ -412,7 +571,8 @@ export function createHydraWrapper({
         ...(args.kind ? { type: args.kind } : {})
       };
       const envelope = await call("/context (delete)", timeoutMs, () =>
-        client.context.delete(request, requestOptions(timeoutMs))
+        client.context.delete(request, requestOptions(timeoutMs)),
+        "write"
       );
       const data = requireResult(
         "/context (delete)",
@@ -430,14 +590,15 @@ export function createHydraWrapper({
       const timeoutMs = opts.timeoutMs ?? writeTimeoutMs;
       const request = { database: args.database, ...(args.extra || {}) };
       return unwrapAndNormalize(
-        await call("/databases (create)", timeoutMs, () => client.databases.create(request, requestOptions(timeoutMs)))
+        await call("/databases (create)", timeoutMs, () => client.databases.create(request, requestOptions(timeoutMs)), "write")
       );
     },
     async delete(args = {}, opts = {}) {
       const timeoutMs = opts.timeoutMs ?? writeTimeoutMs;
       return unwrapAndNormalize(
         await call("/databases (delete)", timeoutMs, () =>
-          client.databases.delete({ database: args.database }, requestOptions(timeoutMs))
+          client.databases.delete({ database: args.database }, requestOptions(timeoutMs)),
+          "write"
         )
       );
     },
@@ -475,6 +636,15 @@ export function createHydraWrapper({
   };
 
   return {
+    // The refusal that stops calls on `surface` now, or null.
+    billingBlock(surface) {
+      const held = blocks[surface];
+      return held && Date.parse(held.until) > Date.now() ? held : null;
+    },
+    // The refusal a call in this process got on `surface`, or null.
+    refusedInThisRun(surface) {
+      return refusedHere.has(surface) ? blocks[surface] ?? null : null;
+    },
     // Exposed as PROPERTIES: plugin code duck-types these as fields.
     tenantId: database,
     subTenantId: collection,

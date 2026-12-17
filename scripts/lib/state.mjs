@@ -172,6 +172,22 @@ export async function writeState(dataDir, state, { removedFilePaths = [] } = {})
   await withLock(`${statePath}.lock`, STATE_LOCK, () => mergeAndWrite(dataDir, statePath, state, removedFilePaths));
 }
 
+/**
+ * Change state.json in place under its lock: `mutate` gets what is on disk now,
+ * so a change to one field cannot put back another writer's older copy of it.
+ * @param dataDir string - the plugin data folder
+ * @param mutate function - (current) => void, edits current in place
+ */
+export async function updateState(dataDir, mutate) {
+  await ensureDataDir(dataDir);
+  const statePath = path.join(dataDir, "state.json");
+  await withLock(`${statePath}.lock`, STATE_LOCK, async () => {
+    const current = await readStateFile(dataDir);
+    mutate(current);
+    await writeAtomically(statePath, `${JSON.stringify(current, null, 2)}\n`);
+  });
+}
+
 // A lock's owner refreshes its file time every third of `staleMs` while it works, so a lock is
 // stale only when its owner stopped (died or hung), however long the work takes. A waiter waits
 // longer than `staleMs`, so it takes over a dead owner's lock before it gives up.
