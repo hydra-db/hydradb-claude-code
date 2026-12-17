@@ -91,6 +91,14 @@ export function parseBillingRefusal(status, body) {
     return null;
   }
   const field = (...keys) => pick(detail, ...keys) ?? pick(details, ...keys);
+  if (field("claimable") === true) {
+    return {
+      code,
+      message: redactSecrets(String(pick(parsed?.error, "message") ?? pick(detail, "message") ?? pick(parsed, "message") ?? code)),
+      upgradeUrl: field("upgrade_url", "upgradeUrl"),
+      resetsAt: PLAN_CODES.has(code) ? null : String(field("resets_at", "resetsAt") ?? "")
+    };
+  }
   const upgradeUrl = String(field("upgrade_url", "upgradeUrl") ?? DEFAULT_UPGRADE_URL);
   if (PLAN_CODES.has(code)) {
     return planRefusal(code, upgradeUrl);
