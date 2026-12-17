@@ -143,3 +143,51 @@ test("a stale alias record does not delete the source of a live file with the sa
     `a.md was not uploaded: ${JSON.stringify(summary.syncedFiles)}`
   );
 });
+
+// A stale two-chunk alias record and a live a.md that now fits in one chunk. The live file owns
+// only its current id; the stale record's old chunk ids must be deleted (review of #32).
+test("a stale alias record deletes old chunk ids the live file no longer owns", async () => {
+  const { syncWorkspace } = await import(pathToFileURL(path.join(ROOT, "scripts/lib/workspace-sync.mjs")).href);
+  const real = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "hydra-symlink-shrink-")));
+  const aFile = path.join(real, "a.md");
+  const bFile = path.join(real, "b.md");
+  fs.writeFileSync(aFile, "# A\n\nshort live a text\n");
+  fs.writeFileSync(bFile, "# B\n\nb text\n");
+  const uploaded = [];
+  const deletedIds = [];
+  const client = {
+    tenantId: "db",
+    subTenantId: "",
+    addMemories: async (batch) => {
+      const ids = (batch || []).map((item) => item.source_id).filter(Boolean);
+      uploaded.push(...ids);
+      return { acceptedIds: ids, failedIds: [] };
+    },
+    uploadKnowledge: async (batch) => ({ acceptedIds: (batch || []).map((item) => item.id).filter(Boolean), failedIds: [] }),
+    deleteKnowledge: async (ids) => { deletedIds.push(...ids); return { deletedIds: ids, failedIds: [] }; },
+    deleteMemories: async (ids) => { deletedIds.push(...ids); return { deletedIds: ids, failedIds: [] }; }
+  };
+  const config = {
+    includeGlobs: ["**/*.md"], excludeGlobs: [], maxFileSizeBytes: 1e6, maxFilesPerSync: 25, maxMemoryCharsPerChunk: 1e6,
+    maxMemoryChunksPerFile: 1, ingestionMode: "memory", writeTimeoutMs: 15000, userName: "", workspaceMemoryCustomInstructions: ""
+  };
+  const alias = fs.mkdtempSync(path.join(os.tmpdir(), "hydra-symlink-shrink-alias-"));
+  fs.rmdirSync(alias);
+  fs.symlinkSync(real, alias, "junction");
+  const state = {
+    files: {
+      [path.join(alias, "b.md")]: { digest: "stale", relPath: "a.md", target: "memory", chunkCount: 2, syncedAt: "2026-11-01T00:00:00.000Z" },
+      [bFile]: { digest: "stale-b", relPath: "b.md", target: "memory", chunkCount: 1, syncedAt: "2026-11-01T00:00:00.000Z" }
+    },
+    sessions: {},
+    lastSessionId: "",
+    lastRecall: null
+  };
+
+  await syncWorkspace({ client, config, projectRoot: real, workspaceName: "w", state });
+  const liveId = uploaded.find((id) => !id.includes(":chunk:") && deletedIds.indexOf(id) === -1);
+  assert.equal(deletedIds.length, 2, `deleted: ${JSON.stringify(deletedIds)}`);
+  assert.ok(deletedIds.every((id) => id.includes(":chunk:")), `deleted: ${JSON.stringify(deletedIds)}`);
+  assert.ok(uploaded.length > 0 && !uploaded.some((id) => deletedIds.includes(id)), `uploaded ${JSON.stringify(uploaded)} deleted ${JSON.stringify(deletedIds)}`);
+  assert.ok(liveId, "live a.md id survives");
+});

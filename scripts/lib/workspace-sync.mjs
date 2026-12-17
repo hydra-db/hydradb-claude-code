@@ -606,15 +606,58 @@ export async function syncWorkspace({
     const deletedMemoryPaths = [];
     const deletedKnowledgePaths = [];
 
+    // Source ids that live files own in this run: the new ids of staged files, and the recorded
+    // ids of unchanged or deferred files. A stale record may delete only ids outside this set.
+    const liveOwnedIds = { memory: new Set(), knowledge: new Set() };
+    const addOwned = (target, relPath, chunkCount) => {
+      if (target === "memory") {
+        for (const id of memorySourceIds(projectRoot, relPath, chunkCount || 1)) {
+          liveOwnedIds.memory.add(id);
+        }
+      } else if (target === "knowledge") {
+        liveOwnedIds.knowledge.add(fileSourceId(projectRoot, relPath));
+      }
+    };
+    for (const file of staged) {
+      addOwned(file.target, file.relPath, file.chunkCount);
+    }
+    for (const key of scannedPaths) {
+      if (stagedByPath.has(key) || ineligibleByPath.has(key)) continue;
+      const record = state.files[key];
+      if (record) addOwned(record.target, record.relPath, record.chunkCount);
+    }
+
     for (const [filePath, previous] of Object.entries(state.files || {})) {
       const wasDeleted = !scannedPaths.has(filePath);
       const ineligible = ineligibleByPath.get(filePath);
       const stagedEntry = stagedByPath.get(filePath);
 
-      // A live file still owns this relPath, so its source ids are current. Deleting them would
-      // remove live content, and a later sync would skip the file as unchanged. Drop the stale
-      // record only.
+      // A live file still uses this relPath. Keep the ids it owns in this run, and delete the rest
+      // of the stale record's ids (extra chunks after a shrink, or the other target after a
+      // memory/knowledge switch). Deletion is confirmed per id below, so an unconfirmed id is
+      // retried on the next sync.
       if (wasDeleted && previous?.relPath && liveRelPaths.has(previous.relPath)) {
+        if (previous.target === "memory") {
+          const staleIds = memorySourceIds(projectRoot, previous.relPath, previous.chunkCount || 1)
+            .filter((id) => !liveOwnedIds.memory.has(id));
+          if (!staleIds.length) {
+            delete state.files[filePath];
+            continue;
+          }
+          for (const id of staleIds) memoryIdsToDelete.add(id);
+          deletedMemoryPaths.push({ filePath, relPath: previous.relPath, ids: staleIds, reason: "stale-alias" });
+          continue;
+        }
+        if (previous.target === "knowledge") {
+          const knowledgeId = fileSourceId(projectRoot, previous.relPath);
+          if (liveOwnedIds.knowledge.has(knowledgeId)) {
+            delete state.files[filePath];
+            continue;
+          }
+          knowledgeIdsToDelete.push(knowledgeId);
+          deletedKnowledgePaths.push({ filePath, relPath: previous.relPath, id: knowledgeId, reason: "stale-alias" });
+          continue;
+        }
         delete state.files[filePath];
         continue;
       }
