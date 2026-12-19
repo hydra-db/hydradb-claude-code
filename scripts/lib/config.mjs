@@ -6,6 +6,23 @@ export const PROJECT_CONFIG_FILES = [
   ".hydradb-plugin.local.json"
 ];
 
+// The setup choice shown when no API key is set: hosted first, then local. Plain lines with exact
+// commands, so an agent can finish setup without the docs. The HydraDB CLI and MCP server print
+// the same two options. `init --agent claude-code --claimable` writes the key and database to
+// .hydradb-plugin.local.json, which loadConfig reads, and adds the hydradb MCP server to .mcp.json.
+export function noApiKeyMessage() {
+  return [
+    "No API key configured. Choose one option:",
+    "1. Hosted HydraDB (recommended):",
+    "   No account: npx -y @hydradb/setup@latest init -y --agent claude-code --claimable",
+    "   The database is free for 30 days. Claim it to keep it.",
+    "   With an account: get an API key at https://dashboard.hydradb.com/keys",
+    `   Then restart Claude Code. No account: setup writes ${PROJECT_CONFIG_FILES[1]}, which this plugin reads. With a key: set HYDRADB_API_KEY and HYDRADB_DATABASE, or add ${PROJECT_CONFIG_FILES[0]} to the workspace.`,
+    "2. Local dev mode (free, no account):",
+    '   pip install "selfgraph[mcp,kuzu]" && selfgraph install'
+  ].join("\n");
+}
+
 const DEFAULT_INCLUDE_GLOBS = [
   "CLAUDE.md",
   ".claude/**/*.md",
