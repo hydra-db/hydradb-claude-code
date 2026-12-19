@@ -10,12 +10,17 @@
 // into plain Errors the plugin already understands, cap retries under the hook
 // budgets, and send API-Version: 2 (the SDK does this).
 
+import { readFileSync } from "node:fs";
 import { HydraDBClient, HydraDBError, HydraDBTimeoutError } from "../../vendor/hydradb-sdk.mjs";
 import { redactSecrets, registerSecret } from "../sanitize.mjs";
 
 const DEFAULT_API_BASE = "https://api.hydradb.com";
 const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
 const DEFAULT_WRITE_TIMEOUT_MS = 15000;
+
+// Every request names this plugin, so the API counts it as plugin traffic and not as the SDK's.
+const { version } = JSON.parse(readFileSync(new URL("../../../package.json", import.meta.url), "utf8"));
+const CLIENT_HEADERS = { "X-HydraDB-Client": `hydradb-claude-code/${version}` };
 
 // Recall failures must degrade, never hang a hook. A retrying SDK inside a 20s
 // UserPromptSubmit/Stop budget turns a fast failure into a hook timeout, so we
@@ -381,6 +386,7 @@ export function createHydraWrapper({
         token: apiKey,
         baseUrl: baseUrl.replace(/\/+$/g, ""),
         maxRetries: MAX_RETRIES,
+        headers: CLIENT_HEADERS,
         ...(fetchImpl ? { fetch: fetchImpl } : {})
       });
     } catch (error) {
