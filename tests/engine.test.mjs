@@ -1547,3 +1547,23 @@ test("an edit-hook sync deletes the chunks a shrunk file no longer has; unchange
     api.close();
   }
 });
+
+test("every request names the plugin and its version in X-HydraDB-Client", async () => {
+  const { version } = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
+  const clients = [];
+  const api = await billingServer((route, ids, req) => {
+    clients.push(req.headers["x-hydradb-client"]);
+    return route === "query" ? OK_QUERY : okIngest(ids);
+  });
+  const dataDir = tempDir("client-header-data");
+  const workspace = tempDir("client-header-ws");
+  const env = { HYDRADB_API_KEY: "test-key", HYDRADB_DATABASE: "test-db", HYDRADB_BASE_URL: api.url, HYDRADB_CAPTURE_MODE: "turn", CLAUDE_PLUGIN_DATA: dataDir };
+  try {
+    await runHook("user-prompt-submit", { env, cwd: workspace, stdin: JSON.stringify({ session_id: "s", prompt: "which queue does the orders service read from?" }) });
+    await runHook("stop", { env, cwd: workspace, stdin: JSON.stringify({ session_id: "s", last_assistant_message: "The orders service reads from the orders queue." }) });
+    assert.ok(api.calls.query > 0 && api.calls.ingest > 0, JSON.stringify(api.calls));
+    assert.deepEqual(clients, Array(clients.length).fill(`hydradb-claude-code/${version}`));
+  } finally {
+    api.close();
+  }
+});
