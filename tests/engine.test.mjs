@@ -19,7 +19,8 @@ const PLUGIN = path.join(ROOT, "scripts", "plugin.mjs");
 // A developer shell configured for HydraDB must not reach these tests.
 const CLEAN_ENV = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^HYDRA(DB)?_/.test(name)));
 
-const tempDir = (label) => fs.mkdtempSync(path.join(os.tmpdir(), `hydradb-engine-${label}-`));
+// Real path: sync state keys files by their resolved path, so tests compare resolved paths too.
+const tempDir = (label) => fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), `hydradb-engine-${label}-`)));
 
 /** A localhost port with nothing listening on it. */
 async function closedPort() {
