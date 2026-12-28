@@ -27,7 +27,7 @@ Or run the setup tool yourself with `npx -y @hydradb/setup@latest init --agent c
 
 - **Node.js** >= 18
 - **npm**
-- A **HydraDB** API key and a database. No account yet? Run `npx -y @hydradb/setup@latest init -y --agent claude-code --claimable` in your project: it creates a claimable database and a key, and installs this plugin. Or sign up at [hydradb.com](https://hydradb.com)
+- A **HydraDB** API key and a database. No account yet? Run `npx -y @hydradb/setup@latest init -y --agent claude-code --claimable --email <address>` in your project, with your own email address: it creates a claimable database and a key, and installs this plugin. Claim the database within 3 days to keep it. Or sign up at [hydradb.com](https://hydradb.com)
 - **Claude Code** installed
 
 ## Quick Start

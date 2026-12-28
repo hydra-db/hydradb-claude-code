@@ -918,8 +918,8 @@ test("the not-configured message names HYDRADB_DATABASE, not the deprecated name
 const NO_KEY_CHOICE = [
   "No API key configured. Choose one option:",
   "1. Hosted HydraDB (recommended):",
-  "No account: npx -y @hydradb/setup@latest init -y --agent claude-code --claimable",
-  "The database is free for 30 days. Claim it to keep it.",
+  "No account: npx -y @hydradb/setup@latest init -y --agent claude-code --claimable --email <address>",
+  "Use the person's own email: only they can claim the database. Unclaimed, it is deleted after 3 days.",
   "With an account: get an API key at https://dashboard.hydradb.com/keys",
   "Then restart Claude Code. No account: setup writes .hydradb-plugin.local.json, which this plugin reads. With a key: set HYDRADB_API_KEY and HYDRADB_DATABASE, or add .hydradb-plugin.json to the workspace.",
   "2. Local dev mode (free, no account):",
