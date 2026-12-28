@@ -283,9 +283,24 @@ export function extractPathsFromToolInput(toolInput, cwd) {
     .filter(Boolean);
 }
 
+// The key a file is tracked under: its real path. A symlinked path and its target then share one entry.
+async function canonicalPath(filePath) {
+  try {
+    return await fs.realpath(filePath);
+  } catch {
+    // A file that is gone has no real path. Resolve its folder so a symlinked folder still matches.
+    const dir = await fs.realpath(path.dirname(filePath)).catch(() => path.dirname(filePath));
+    return path.join(dir, path.basename(filePath));
+  }
+}
+
 async function candidateSummary(filePath, projectRoot, config) {
   const stats = await fs.stat(filePath);
-  const relPath = toPosix(path.relative(projectRoot, filePath));
+  // Compare resolved paths. A project reached through a symlink (macOS /var -> /private/var)
+  // reports the link path for an edit but the resolved path for the root (#29).
+  const realFile = await fs.realpath(filePath);
+  const realRoot = await fs.realpath(projectRoot);
+  const relPath = toPosix(path.relative(realRoot, realFile));
 
   if (!relPath || relPath.startsWith("../")) {
     return { eligible: false, relPath, reason: "outside-project-root" };
@@ -480,14 +495,47 @@ export async function syncWorkspace({
     }
   };
 
+  // Re-key tracked files by real path. Entries written before this change may use a symlink path;
+  // a full sync would see that path as deleted and remove the shared source. A canonical entry wins.
+  // Records merge only when they track the same relPath. A file replaced by a symlink to another
+  // file keeps its own record under its old key, so the deletion pass still removes its content.
+  const migratedFileKeys = [];
+  const existingFiles = state.files || {};
+  const rekeyed = {};
+  const keptAliases = {};
+  const aliases = [];
+  for (const [key, entry] of Object.entries(existingFiles)) {
+    const real = await canonicalPath(key);
+    if (key === real) {
+      rekeyed[real] = entry;
+    } else {
+      aliases.push({ key, real, entry });
+    }
+  }
+  for (const { key, real, entry } of aliases) {
+    const clash = rekeyed[real];
+    if (!clash) {
+      rekeyed[real] = entry;
+      migratedFileKeys.push(key);
+    } else if (clash.relPath === entry.relPath) {
+      migratedFileKeys.push(key);
+    } else {
+      keptAliases[key] = entry;
+    }
+  }
+  state.files = { ...rekeyed, ...keptAliases };
+  summary.migratedFileKeys = migratedFileKeys;
+
   const staged = [];
   const scannedPaths = new Set();
+  const liveRelPaths = new Set();
   const ineligibleByPath = new Map();
   const stagedByPath = new Map();
 
   for (const filePath of filesToCheck) {
     summary.scanned += 1;
-    scannedPaths.add(filePath);
+    const key = await canonicalPath(filePath);
+    scannedPaths.add(key);
 
     try {
       const details = await candidateSummary(filePath, projectRoot, config);
@@ -496,11 +544,12 @@ export async function syncWorkspace({
         if (details.relPath) {
           summary.skippedFiles.push({ path: details.relPath, reason: details.reason });
         }
-        ineligibleByPath.set(filePath, details);
+        ineligibleByPath.set(key, details);
         continue;
       }
 
-      const previous = state.files[filePath];
+      liveRelPaths.add(details.relPath);
+      const previous = state.files[key];
       if (!force && previous && previous.digest === details.digest) {
         summary.skipped += 1;
         summary.skippedFiles.push({ path: details.relPath, reason: "unchanged" });
@@ -528,12 +577,13 @@ export async function syncWorkspace({
 
       staged.push({
         ...details,
+        filePath: key,
         chunkCount,
         target,
         tenantId: client.tenantId,
         subTenantId: client.subTenantId
       });
-      stagedByPath.set(filePath, {
+      stagedByPath.set(key, {
         relPath: details.relPath,
         target,
         chunkCount
@@ -612,10 +662,61 @@ export async function syncWorkspace({
     const deletedMemoryPaths = [];
     const deletedKnowledgePaths = [];
 
+    // Source ids that live files own in this run: the new ids of staged files, and the recorded
+    // ids of unchanged or deferred files. A stale record may delete only ids outside this set.
+    const liveOwnedIds = { memory: new Set(), knowledge: new Set() };
+    const addOwned = (target, relPath, chunkCount) => {
+      if (target === "memory") {
+        for (const id of memorySourceIds(projectRoot, relPath, chunkCount || 1)) {
+          liveOwnedIds.memory.add(id);
+        }
+      } else if (target === "knowledge") {
+        liveOwnedIds.knowledge.add(fileSourceId(projectRoot, relPath));
+      }
+    };
+    for (const file of staged) {
+      addOwned(file.target, file.relPath, file.chunkCount);
+    }
+    for (const key of scannedPaths) {
+      if (stagedByPath.has(key) || ineligibleByPath.has(key)) continue;
+      const record = state.files[key];
+      if (record) addOwned(record.target, record.relPath, record.chunkCount);
+    }
+
     for (const [filePath, previous] of Object.entries(state.files || {})) {
       const wasDeleted = !scannedPaths.has(filePath);
       const ineligible = ineligibleByPath.get(filePath);
       const stagedEntry = stagedByPath.get(filePath);
+
+      // A live file still uses this relPath. Keep the ids it owns in this run, and delete the rest
+      // of the stale record's ids (extra chunks after a shrink, or the other target after a
+      // memory/knowledge switch). Deletion is confirmed per id below, so an unconfirmed id is
+      // retried on the next sync.
+      if (wasDeleted && previous?.relPath && liveRelPaths.has(previous.relPath)) {
+        if (previous.target === "memory") {
+          const staleIds = memorySourceIds(projectRoot, previous.relPath, previous.chunkCount || 1)
+            .filter((id) => !liveOwnedIds.memory.has(id));
+          if (!staleIds.length) {
+            delete state.files[filePath];
+            continue;
+          }
+          for (const id of staleIds) memoryIdsToDelete.add(id);
+          deletedMemoryPaths.push({ filePath, relPath: previous.relPath, ids: staleIds, reason: "stale-alias" });
+          continue;
+        }
+        if (previous.target === "knowledge") {
+          const knowledgeId = fileSourceId(projectRoot, previous.relPath);
+          if (liveOwnedIds.knowledge.has(knowledgeId)) {
+            delete state.files[filePath];
+            continue;
+          }
+          knowledgeIdsToDelete.push(knowledgeId);
+          deletedKnowledgePaths.push({ filePath, relPath: previous.relPath, id: knowledgeId, reason: "stale-alias" });
+          continue;
+        }
+        delete state.files[filePath];
+        continue;
+      }
 
       if (previous?.target === "memory") {
         const movedAwayFromMemory = stagedEntry && stagedEntry.target !== "memory";
