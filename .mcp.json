@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "hydradb": {
+      "type": "http",
+      "url": "https://mcp.hydradb.com"
+    }
+  }
+}
