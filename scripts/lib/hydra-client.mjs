@@ -1,5 +1,6 @@
 import { createHydraWrapper, classifyIngestion, HydraBillingError } from "./hydra/index.mjs";
-import { chunkCutMarker, redactSecrets, truncateMarked, unwrapAppKnowledgeEnvelope } from "./sanitize.mjs";
+import { splitServerPrompt } from "./context-format.mjs";
+import { chunkCutMarker, hasCredentialSuffix, normalizeText, redactPartialPrivateKey, redactPrivateKeyBlocks, redactSecrets, truncateMarked, unwrapAppKnowledgeEnvelope } from "./sanitize.mjs";
 
 const DEFAULT_API_BASE = "https://api.hydradb.com";
 const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
@@ -118,6 +119,34 @@ function extractChunkRelations(chunk) {
     })
     .filter(Boolean)
     .slice(0, 3);
+}
+
+const compactCredentialAliases = new Set(
+  ["", "access", "refresh", "auth", "authentication", "bearer", "id", "session", "api", "client", "service", "user", "app", "oauth", "db", "database"]
+    .flatMap((prefix) => ["authorization", "cookie"]
+      .flatMap((suffix) => [prefix + suffix, prefix + suffix + "value", prefix + suffix + "header"]))
+);
+
+function isCredentialKey(key) {
+  const parts = key
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  if (parts.length > 1 && ["value", "header"].includes(parts.at(-1))) parts.pop();
+  const tail = parts.slice(-2).join("_");
+  return compactCredentialAliases.has(parts.at(-1)) || hasCredentialSuffix(tail) || tail === "secret_key";
+}
+
+function redactStructured(value) {
+  if (typeof value === "string") return redactSecrets(value);
+  if (Array.isArray(value)) return value.map(redactStructured);
+  if (value && typeof value === "object") return Object.fromEntries(
+    Object.entries(value).map(([key, entry]) => [
+      redactSecrets(key),
+      isCredentialKey(key) ? "[REDACTED]" : redactStructured(entry)
+    ])
+  );
+  return value;
 }
 
 function sanitizeNode(node) {
@@ -320,8 +349,8 @@ function extractDetailedQueryPaths(response) {
 const CHUNK_TEXT_CHARS = 1200;
 
 function normalizeChunk(chunk) {
-  const stored = redactSecrets(extractChunkText(chunk)).trim();
-  const sourceId = chunk?.source_id || chunk?.id || "";
+  const stored = redactPartialPrivateKey(redactSecrets(extractChunkText(chunk))).trim();
+  const sourceId = redactSecrets(chunk?.source_id || chunk?.id || "");
   return {
     title: trimText(redactSecrets(extractChunkTitle(chunk)), 120),
     sourceTitle: trimText(redactSecrets(extractChunkTitle(chunk)), 120),
@@ -344,12 +373,90 @@ function normalizeChunk(chunk) {
   };
 }
 
+// The text of a file this plugin synced, from the one-line JSON envelope HydraDB stores it in. Any
+// other line comes back as it is: a user's own JSON must keep all its fields.
+function unwrapWorkspaceFile(line) {
+  try {
+    const { url, content } = JSON.parse(line);
+    return url.startsWith("hydradb://workspace/") && content.text.trim() ? content.text : line;
+  } catch {
+    return line;
+  }
+}
+
+const TABLE_OMITTED = "[table omitted: credential column]";
+const MARKDOWN_TABLE = /^(\|[^\n]+\|)[ \t]*\n[ \t]*\|[ :|-]+\|[ \t]*(?:\n[ \t]*\|[^\n]*)*/gm;
+
+function redactPromptTables(text, records) {
+  const cellValues = (value) => value == null ? [] : typeof value === "object"
+    ? Object.values(value).flatMap(cellValues)
+    : [String(value)].filter(Boolean);
+  const values = [...new Set((Array.isArray(records) ? records : []).flatMap((record) =>
+    Object.entries(record || {}).flatMap(([key, value]) => isCredentialKey(key) ? cellValues(value) : [])
+  ))];
+  const splitRow = (row) => row.split(/(?<!\\)\|/);
+  const cellText = (cell) => cell.replace(/\\([\\|_*`])/g, "$1").trim();
+  const safe = text.replace(MARKDOWN_TABLE, (table) => {
+    const [header, divider, ...rows] = table.split("\n");
+    const unsafe = new Set();
+    splitRow(header).forEach((cell, i) => {
+      if (isCredentialKey(cellText(cell).replace(/[*`]/g, "").replace(/\s*\([^()]*\)\s*$/, ""))) unsafe.add(i);
+    });
+    const data = rows.map(splitRow);
+    if (values.length) for (const row of data) row.forEach((cell, i) => {
+      if (values.includes(cellText(cell))) unsafe.add(i);
+    });
+    if (!unsafe.size) return table;
+    return [header, divider, ...data.map((row) => row.map((cell, i) => unsafe.has(i) ? " [REDACTED] " : cell).join("|")),
+      "[table credential cells redacted]"].join("\n");
+  });
+  if (!values.length || safe !== text) return safe;
+  const withoutSection = safe.replace(/^## Table query\b[^\n]*(?:\n(?!## )[^\n]*)*/gm, TABLE_OMITTED);
+  if (withoutSection !== safe) return withoutSection;
+  return values.sort((a, b) => b.length - a.length).reduce((body, value) =>
+    body.split(value).join("[REDACTED:credential-table-value]"), withoutSection
+  );
+}
+
+function redactPromptText(text, chunks) {
+  const resultStarts = (prompt) => {
+    let offset = 0;
+    const starts = [0];
+    for (const part of splitServerPrompt(prompt, chunks)) {
+      if (part.isResult && offset) starts.push(offset);
+      offset += part.text.length;
+    }
+    return starts;
+  };
+  const starts = resultStarts(text);
+  const complete = redactPrivateKeyBlocks(text, (start, end) => !starts.some((offset) => start < offset && offset < end));
+  const boundaries = resultStarts(complete);
+  return boundaries.map((start, i) => redactPartialPrivateKey(redactSecrets(complete.slice(start, boundaries[i + 1])))).join("");
+}
+
+// HydraDB's own Markdown rendering of the whole result, made to be put in a prompt as it is.
+function normalizeLlmPrompt(response, chunks, query) {
+  if (typeof response?.llm_prompt !== "string") {
+    return "";
+  }
+  const prompt = normalizeText(response.llm_prompt).trim();
+  if (!chunks.length && typeof query === "string" &&
+      prompt === `# Instructions\n\nThis is the response markdown for the query: ${normalizeText(query)}\n\nNo results found for this query.`) {
+    return "";
+  }
+  const text = prompt
+    // The user's message is in the prompt already; do not repeat a long one here.
+    .replace(/^(This is the response markdown for the query: .{400}).+$/m, "$1...")
+    .replace(/^\{.*"hydradb:\/\/workspace\/.*\}$/gm, unwrapWorkspaceFile);
+  return redactPromptText(redactPromptTables(text, response.tabular_data?.records), chunks);
+}
+
 // Reads the historical snake_case retrieval shape. Its input already arrives
 // snake_cased: recall flows through the wrapper's single normalization seam
 // (scripts/lib/hydra/), which unwraps and snake_cases every SDK response, and
 // the check/golden fixtures are authored snake_case. The polymorphic normalizer
 // is otherwise kept verbatim — it still tolerates the many v1 field spellings.
-export function normalizeRetrievalResponse(response) {
+export function normalizeRetrievalResponse(response, query) {
   const rawChunks = response?.chunks || response?.results || response?.context || [];
   const chunks = Array.isArray(rawChunks)
     ? rawChunks
@@ -368,13 +475,16 @@ export function normalizeRetrievalResponse(response) {
     chunkIdToGroupIds: sanitizeChunkIdToGroupIds(response?.graph_context?.chunk_id_to_group_ids)
   };
 
+  const llmPrompt = normalizeLlmPrompt(response, chunks, query);
   return {
     chunks,
+    ...(response?.warnings?.length ? { warnings: redactStructured(response.warnings) } : {}),
     queryPaths: extractQueryPaths(response),
     graphContext,
     additionalContext: sanitizeAdditionalContextMap(
       response?.additional_context || response?.additionalContext
-    )
+    ),
+    ...(llmPrompt ? { llmPrompt } : {})
   };
 }
 
@@ -438,7 +548,8 @@ export class HydraClient {
           graphContext: options.graphContext ?? true
         },
         { timeoutMs: options.timeoutMs ?? this.requestTimeoutMs }
-      )
+      ),
+      query
     );
   }
 
@@ -455,7 +566,8 @@ export class HydraClient {
           graphContext: options.graphContext ?? true
         },
         { timeoutMs: options.timeoutMs ?? this.requestTimeoutMs }
-      )
+      ),
+      query
     );
   }
 

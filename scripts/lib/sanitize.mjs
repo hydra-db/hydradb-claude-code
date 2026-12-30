@@ -27,7 +27,13 @@
 // The words match in any letter case; the regexes have no `i` flag, so the separator can tell an
 // UPPER_CASE name from one with lower-case letters.
 const anyCase = (pattern) => pattern.replace(/[a-z]/g, (letter) => `[${letter.toUpperCase()}${letter}]`);
-const CREDENTIAL_NAME = `[A-Za-z0-9_.-]{0,64}${anyCase("(?:secret|token|passw(?:or)?d|pwd|api[_-]?key|access[_-]?key|private[_-]?key|credentials?)")}`;
+const CREDENTIAL_SUFFIX = "(?:secret|token|passw(?:or)?d|pwd|api[_-]?key|access[_-]?key|private[_-]?key|credentials?)";
+const CREDENTIAL_NAME = `[A-Za-z0-9_.-]{0,64}${anyCase(CREDENTIAL_SUFFIX)}`;
+const credentialSuffix = new RegExp(`${CREDENTIAL_SUFFIX}$`, "i");
+
+export function hasCredentialSuffix(name) {
+  return credentialSuffix.test(name);
+}
 
 // An assigned value: a whole quoted string of any length (spaces and punctuation included), or a
 // bare word up to the next space or quote. A bare word keeps all its punctuation, but it ends
@@ -311,6 +317,18 @@ function assigned(match, groups) {
   return { value, lead: match.slice(0, match.lastIndexOf(value)) };
 }
 
+const PRIVATE_KEY_BLOCK = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g;
+
+export function redactPrivateKeyBlocks(text, isComplete) {
+  return text.replace(PRIVATE_KEY_BLOCK, (match, offset) => isComplete(offset, offset + match.length) ? "[REDACTED:private-key]" : match);
+}
+
+export function redactPartialPrivateKey(text) {
+  return text
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(\n*)$/, "[REDACTED:private-key]$1")
+    .replace(/^(?:[A-Za-z0-9+/=]+\n)+-----END [A-Z ]*PRIVATE KEY-----/gm, "[REDACTED:private-key]");
+}
+
 const SECRET_PATTERNS = [
   { label: "anthropic", regex: /\bsk-ant-[A-Za-z0-9_-]{16,}\b/g },
   { label: "openai", regex: /\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}\b/g },
@@ -335,11 +353,16 @@ const SECRET_PATTERNS = [
   { label: "npm", regex: /\bnpm_[A-Za-z0-9]{36}\b/g },
   {
     label: "private-key",
-    regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g
+    regex: PRIVATE_KEY_BLOCK
   },
   {
     label: "jwt",
     regex: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9._-]{10,}\.[A-Za-z0-9._-]{10,}\b/g
+  },
+  {
+    label: "bearer",
+    regex: /(\bauthorization\b["']?[ \t]*[:=][ \t]*["']?bearer[ \t]+)[A-Za-z0-9._~+/-]+=*/gi,
+    keep: 1
   },
   {
     label: "bearer",
@@ -359,6 +382,10 @@ const SECRET_PATTERNS = [
     // The scheme is at most 32 characters, so a long run of letters and dashes is scanned once.
     regex: /(\b[a-z][a-z0-9+.-]{0,31}:\/\/[^\s:/?#@]*:)[^\s/?#@]+(?=@)/gi,
     keep: 1
+  },
+  {
+    label: "secret-value",
+    regex: new RegExp(String.raw`(\*\*|__)${CREDENTIAL_NAME}(?::\1|\1:)[ \t]*(?:${QUOTED_VALUE}|${BARE_VALUE})`, "gm")
   },
   {
     label: "generic-secret",
@@ -452,6 +479,37 @@ export function registerSecret(value) {
   if (typeof value === "string" && value.trim().length > 0) {
     registeredSecrets.add(value.trim());
   }
+}
+
+export function extractVisibleText(value) {
+  if (typeof value === "string") {
+    return value.trim();
+  }
+
+  if (Array.isArray(value)) {
+    return value.map((entry) => extractVisibleText(entry)).filter(Boolean).join("\n\n").trim();
+  }
+
+  if (value && typeof value === "object") {
+    if (typeof value.text === "string" && (!value.type || value.type === "text")) {
+      return value.text.trim();
+    }
+    if (Array.isArray(value.content)) {
+      return extractVisibleText(value.content);
+    }
+    if (typeof value.content === "string") {
+      return value.content.trim();
+    }
+    if (Array.isArray(value.parts)) {
+      return extractVisibleText(value.parts);
+    }
+    if (value.message) {
+      return extractVisibleText(value.message);
+    }
+    return "";
+  }
+
+  return "";
 }
 
 export function normalizeText(text) {

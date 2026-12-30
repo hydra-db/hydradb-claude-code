@@ -11,6 +11,7 @@
 // budgets, and send API-Version: 2 (the SDK does this).
 
 import { readFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { HydraDBClient, HydraDBError, HydraDBTimeoutError } from "../../vendor/hydradb-sdk.mjs";
 import { redactSecrets, registerSecret } from "../sanitize.mjs";
 
@@ -133,6 +134,12 @@ function coerceBody(body) {
   }
 }
 
+function queryDiagnostic(body) {
+  const message = [body?.error?.message, body?.detail?.message, body?.message]
+    .find((value) => typeof value === "string" && value.trim());
+  return message ? redactSecrets(message).replace(/\s+/g, " ").trim().slice(0, 160) : "";
+}
+
 // The SDK aborts a request that outlives timeoutInSeconds with this reason and
 // raises it as a plain HydraDBError whose cause is the string, not as a
 // HydraDBTimeoutError.
@@ -187,6 +194,10 @@ function translateError(error, label, timeoutMs) {
   }
   if (error instanceof HydraDBError) {
     const status = error.statusCode != null ? ` with ${error.statusCode}` : "";
+    if (label === "/query") {
+      const diagnostic = queryDiagnostic(error.body);
+      return new HydraWrapperError(`${label} failed${status}${diagnostic ? `: ${diagnostic}` : ""}`);
+    }
     const body = coerceBody(error.body);
     return new HydraWrapperError(redactSecrets(`${label} failed${status}${body ? `: ${body}` : ""}`));
   }
@@ -244,6 +255,10 @@ function isEnvelopeSuccessFalse(value) {
 function requireResult(label, data, isResult) {
   if (data && typeof data === "object" && isResult(data)) {
     return data;
+  }
+  if (label === "/query") {
+    const diagnostic = queryDiagnostic(data);
+    throw new HydraWrapperError(`${label} returned a response that is not a HydraDB result${diagnostic ? `: ${diagnostic}` : ""}`);
   }
   throw new HydraWrapperError(
     redactSecrets(`${label} returned a response that is not a HydraDB result: ${coerceBody(data).slice(0, 300)}`)
@@ -493,11 +508,24 @@ export function createHydraWrapper({
         ...(args.recencyBias != null ? { recencyBias: args.recencyBias } : {}),
         ...(args.graphContext != null ? { graphContext: args.graphContext } : {})
       };
-      return requireResult(
+      const envelope = await call("/query", timeoutMs, () => client.query(request, requestOptions(timeoutMs)));
+      if (isEnvelopeSuccessFalse(envelope)) {
+        const message = queryDiagnostic(envelope);
+        throw new HydraWrapperError(`/query failed: ${message || "the server reported failure"}`);
+      }
+      const data = requireResult(
         "/query",
-        unwrapAndNormalize(await call("/query", timeoutMs, () => client.query(request, requestOptions(timeoutMs)))),
+        unwrapAndNormalize(envelope),
         (data) => Array.isArray(data.chunks) || data.chunks === null
       );
+      const warnings = [];
+      for (const list of [data.warnings, snakeCaseKeys(envelope?.meta?.warnings)]) {
+        if (!Array.isArray(list)) continue;
+        for (const warning of list) {
+          if (!warnings.some((earlier) => isDeepStrictEqual(earlier, warning))) warnings.push(warning);
+        }
+      }
+      return warnings.length ? { ...data, warnings } : data;
     },
 
     async ingest(args = {}, opts = {}) {
