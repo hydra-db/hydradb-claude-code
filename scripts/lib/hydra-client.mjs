@@ -1,5 +1,5 @@
 import { createHydraWrapper, classifyIngestion, HydraBillingError } from "./hydra/index.mjs";
-import { chunkCutMarker, redactSecrets, truncateMarked, unwrapAppKnowledgeEnvelope } from "./sanitize.mjs";
+import { chunkCutMarker, normalizeText, redactSecrets, truncateMarked, unwrapAppKnowledgeEnvelope } from "./sanitize.mjs";
 
 const DEFAULT_API_BASE = "https://api.hydradb.com";
 const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
@@ -118,6 +118,35 @@ function extractChunkRelations(chunk) {
     })
     .filter(Boolean)
     .slice(0, 3);
+}
+
+const compactCredentialAliases = new Set(
+  ["", "access", "refresh", "auth", "authentication", "bearer", "id", "session", "api", "client", "service", "user", "app", "oauth", "db", "database"]
+    .flatMap((prefix) => ["password", "token", "secret", "apikey", "authorization", "cookie", "privatekey"]
+      .flatMap((suffix) => [prefix + suffix, prefix + suffix + "value", prefix + suffix + "header"]))
+);
+
+function isCredentialKey(key) {
+  const parts = key
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  if (parts.length > 1 && ["value", "header"].includes(parts.at(-1))) parts.pop();
+  return compactCredentialAliases.has(parts.at(-1)) ||
+    ["password", "secret", "token", "cookie", "authorization", "apikey", "privatekey"].includes(parts.at(-1)) ||
+    ["api_key", "private_key", "secret_key", "access_key"].includes(parts.slice(-2).join("_"));
+}
+
+function redactStructured(value) {
+  if (typeof value === "string") return redactSecrets(value);
+  if (Array.isArray(value)) return value.map(redactStructured);
+  if (value && typeof value === "object") return Object.fromEntries(
+    Object.entries(value).map(([key, entry]) => [
+      redactSecrets(key),
+      isCredentialKey(key) ? "[REDACTED]" : redactStructured(entry)
+    ])
+  );
+  return value;
 }
 
 function sanitizeNode(node) {
@@ -321,7 +350,7 @@ const CHUNK_TEXT_CHARS = 1200;
 
 function normalizeChunk(chunk) {
   const stored = redactSecrets(extractChunkText(chunk)).trim();
-  const sourceId = chunk?.source_id || chunk?.id || "";
+  const sourceId = redactSecrets(chunk?.source_id || chunk?.id || "");
   return {
     title: trimText(redactSecrets(extractChunkTitle(chunk)), 120),
     sourceTitle: trimText(redactSecrets(extractChunkTitle(chunk)), 120),
@@ -342,6 +371,38 @@ function normalizeChunk(chunk) {
       trimText(redactSecrets(entry), 120)
     )
   };
+}
+
+// The text of a file this plugin synced, from the one-line JSON envelope HydraDB stores it in. Any
+// other line comes back as it is: a user's own JSON must keep all its fields.
+function unwrapWorkspaceFile(line) {
+  try {
+    const { url, content } = JSON.parse(line);
+    return url.startsWith("hydradb://workspace/") && content.text.trim() ? content.text : line;
+  } catch {
+    return line;
+  }
+}
+
+// HydraDB's own Markdown rendering of the whole result, made to be put in a prompt as it is.
+function normalizeLlmPrompt(response) {
+  if (typeof response?.llm_prompt !== "string") {
+    return "";
+  }
+  // The values of a table column named like a credential cannot be told from other text here.
+  const records = response.tabular_data?.records;
+  if (Array.isArray(records) && records.some((record) => Object.keys(record || {}).some(isCredentialKey))) {
+    return "";
+  }
+  return normalizeText(response.llm_prompt)
+    .trim()
+    // The user's message is in the prompt already; do not repeat a long one here.
+    .replace(/^(This is the response markdown for the query: .{400}).+$/m, "$1...")
+    .replace(/^\{.*"hydradb:\/\/workspace\/.*\}$/gm, unwrapWorkspaceFile)
+    // One heading at a time, so that a private key cut off in one result cannot take the next ones with it.
+    .split(/^(?=#{2,3} )/m)
+    .map(redactSecrets)
+    .join("");
 }
 
 // Reads the historical snake_case retrieval shape. Its input already arrives
@@ -368,13 +429,16 @@ export function normalizeRetrievalResponse(response) {
     chunkIdToGroupIds: sanitizeChunkIdToGroupIds(response?.graph_context?.chunk_id_to_group_ids)
   };
 
+  const llmPrompt = normalizeLlmPrompt(response);
   return {
     chunks,
+    ...(response?.warnings?.length ? { warnings: redactStructured(response.warnings) } : {}),
     queryPaths: extractQueryPaths(response),
     graphContext,
     additionalContext: sanitizeAdditionalContextMap(
       response?.additional_context || response?.additionalContext
-    )
+    ),
+    ...(llmPrompt ? { llmPrompt } : {})
   };
 }
 

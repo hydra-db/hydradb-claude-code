@@ -122,7 +122,7 @@ The plugin resolves configuration from multiple layers (later layers override ea
 | `ingestionMode` | `memory` | `memory`, `knowledge`, or `auto` |
 | `recallMode` | `fast` | Recall strategy passed to HydraDB |
 | `graphContext` | `true` | Include graph entity paths and relations in recall |
-| `maxContextChars` | `7000` | Max characters injected into Claude's context per prompt. Recall keeps 1200 characters of each chunk (700 when injected); a cut chunk or block ends with a `[truncated: N more characters ...]` marker |
+| `maxContextChars` | not set | Max characters of recalled text per prompt. When it is not set, the model gets HydraDB's `llm_prompt` whole, up to the 10,000 characters that Claude Code accepts. A higher value has no effect. See [How much text the model gets](#how-much-text-the-model-gets) |
 | `maxMemoryResults` | `6` | Max memory chunks returned per recall |
 | `maxKnowledgeResults` | `4` | Max knowledge chunks returned per recall |
 | `requestTimeoutMs` | `15000` | Timeout for HydraDB read requests |
@@ -173,6 +173,20 @@ The plugin registers [hooks](hooks/hooks.json) into the Claude Code lifecycle:
 - **UserPromptSubmit** — recalls relevant context from HydraDB and injects it as a `<hydradb-context>` block
 - **PostToolUse** — captures file-write activity for incremental sync
 - **Stop** — captures the completed turn (user prompt + assistant response) into HydraDB
+
+### How much text the model gets
+
+HydraDB answers a search with `llm_prompt`, a text made for the model. It has every result in full. The plugin puts that text in the `<hydradb-context>` block and adds no limit of its own.
+
+Claude Code has a limit. It shows the model at most [10,000 characters of a hook](https://code.claude.com/docs/en/hooks#json-output) and by default [30,000 characters of a command](https://code.claude.com/docs/en/tools-reference#output-limits). It replaces a longer text with a file path and a short preview. The plugin stays within both limits:
+
+- The best results go into the block, each one complete.
+- The block ends with a note that says how many results are left out, for example `[truncated: 7 of 12 results not shown in full; read the whole text in <file>]`.
+- The file contains the whole sanitized block, including the results already shown inline. For prompt recall with a verified Claude session path, it goes into that session's tool-results folder, where Claude can read it without asking. Otherwise, and for `/hydradb:query`, it goes into `recall/` in the plugin data directory. The plugin removes its files there after a week on the next overflow write.
+
+To get less text per prompt, set `maxContextChars`. If your config inherited a value from an older example, remove that setting to get more text inline. `/hydradb:query` does not use `maxContextChars`. `query --json` exports the full block as `additionalContext` for scripts when HydraDB provides `llm_prompt`. Claude Code may put a large JSON export in a host-managed file; use plain `query` for complete results inline.
+
+If a HydraDB server sends no `llm_prompt`, the plugin builds the text from the results. It then keeps 700 characters of each result (1,200 in `/hydradb:query`) and 7,000 in total, and marks what it cuts.
 
 ### Capture modes
 

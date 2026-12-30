@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
+import fs from "node:fs/promises";
 import path from "node:path";
 import { describe, test } from "node:test";
 
@@ -11,6 +12,7 @@ import { ingestBodyViolations } from "./lib/accepted.mjs";
 import { HARNESS_HEADER } from "./lib/api.mjs";
 import { createSandbox, hookInput, parseStdoutJson, PLUGIN_ROOT, runHook } from "./lib/sandbox.mjs";
 import { coverageGaps, registeredHooks } from "./lib/surface.mjs";
+import { HOST as HOST_LIMITS } from "../scripts/lib/host.mjs";
 import { FAMILIES, FIXTURES, RESULTS, startSimulator } from "./simulator.mjs";
 
 const KEY = `hdb_sim_${crypto.randomBytes(12).toString("hex")}`;
@@ -454,6 +456,238 @@ describe("every hook and command against good answers", { concurrency: 8 }, () =
       assert.ok(chunkCut, "the 700 character chunk cap cut the note and the block does not say so");
       // Chunk 2 is cut by the block cap and chunk 3 never starts.
       assert.match(context, /\nChunk 2\n[\s\S]* \[truncated: \d+ more characters, 1 more result not shown; query HydraDB for the rest\]\n<\/hydradb-context>$/);
+    })
+  );
+
+  // `count` results of about `size` characters, as HydraDB renders them, and a fact that is in no result.
+  const FACT = "- **team** -decided→ **HERON-77** (relevance 0.02)";
+  const answerOf = (count, size) => {
+    const [recorded] = FIXTURES.families.query.ok_memory.body.data.chunks;
+    const chunks = Array.from({ length: count }, (_, i) => ({
+      ...recorded,
+      id: `memory-${i + 1}`,
+      chunk_uuid: `memory-${i + 1}_chunk`,
+      chunk_content: `START-${i + 1} ${"This step was verified by the team. ".repeat(size / 36)}END-${i + 1}`,
+      extra_context_ids: null
+    }));
+    const llmPrompt = [
+      "# Instructions\n\nThis is the response markdown for the query: ledger cutover\n\n## Results\n\nThe chunks retrieved for this query, ranked by relevance to it. Cite them by number, e.g. [1].\n",
+      chunks.map(({ id, chunk_content: text }, i) => `### ${i + 1}. Session\n- **Relevance:** 0.71 · **Type:** memory\n- **Id:** ${id}\n\n**Original content:**\n${text}\n`).join("\n---\n\n"),
+      `\n## Related facts\n\nFacts from the knowledge graph that connect entities in the results.\n\n${FACT}`
+    ].join("\n");
+    return { chunks, llmPrompt };
+  };
+  const serve = (sim, count, size) => {
+    const { chunks, llmPrompt } = answerOf(count, size);
+    sim.setQueryChunks("memory", chunks, llmPrompt);
+    return llmPrompt;
+  };
+  /** The numbers of the results that `text` has from the first to the last character. */
+  const wholeResults = (text) => [...text.matchAll(/START-(\d+) (?:This step was verified by the team\. )+END-\1\n/g)].map((match) => Number(match[1]));
+  const oneTo = (count) => Array.from({ length: count }, (_, i) => i + 1);
+  const REST_FILE = /; read the whole text in (\S+)\]\n<\/hydradb-context>$/;
+  const injected = async (sb, prompt = "How was the ledger cutover verified?") => {
+    const hook = await runHook(sb, "user-prompt-submit", hookInput.userPromptSubmit(sb, "p1", prompt));
+    assertHookContract("user-prompt-submit", hook);
+    return hook.stdout.trim() ? parseStdoutJson(hook.stdout).hookSpecificOutput.additionalContext : "";
+  };
+
+  // What the host passes to the model whole. The texts below are plain ASCII but for a few signs, so
+  // a limit in bytes is close to one in characters.
+  const { hookLimit, commandLimit } = HOST_LIMITS;
+  const lengthOf = (limits) => limits?.characters ?? limits?.bytes ?? null;
+  const assertWithin = (text, limits) => {
+    if (limits?.characters) assert.ok(text.length <= limits.characters, `${text.length} characters`);
+    if (limits?.bytes) assert.ok(Buffer.byteLength(text) <= limits.bytes, `${Buffer.byteLength(text)} bytes`);
+  };
+  /** The size of each of `count` results that together are about `times` the limit. */
+  const sizeFor = (limits, count, times) => Math.round((lengthOf(limits) * times) / count);
+  const inFile = async (block) => wholeResults(await fs.readFile(REST_FILE.exec(block)?.[1] ?? "no file named", "utf8"));
+
+  test("recall injects HydraDB's llm_prompt whole", async () =>
+    isolated("prompt", {}, async ({ sim, sb }) => {
+      const llmPrompt = serve(sim, 5, hookLimit ? sizeFor(hookLimit, 5, 0.8) : 4000);
+      assert.ok(llmPrompt.length > 7000);
+      const context = await injected(sb);
+      assertWithin(context, hookLimit);
+      assert.ok(context.includes(`\n=== MEMORY CONTEXT ===\n${llmPrompt}\n</hydradb-context>`), "the block does not carry llm_prompt whole");
+      assert.equal(parseStdoutJson((await sb.run(["last-recall", "--json"])).stdout).additionalContext, context);
+    })
+  );
+
+  for (const env of hookLimit ? [{}, { HYDRADB_MAX_CONTEXT_CHARS: String(lengthOf(hookLimit) * 2) }] : []) {
+    test(`recall above the limit of the host keeps complete results and puts the rest in a file ${JSON.stringify(env)}`, async () =>
+      isolated("prompt-long", { ...env, HYDRADB_MAX_MEMORY_RESULTS: "12" }, async ({ sim, sb }) => {
+        serve(sim, 12, sizeFor(hookLimit, 12, 2));
+        const { transcript_path: transcript } = hookInput.userPromptSubmit(sb, "p1", "");
+        if (HOST_LIMITS.sessionOutputs) await fs.mkdir(path.dirname(transcript), { recursive: true });
+        const context = await injected(sb);
+        assertWithin(context, hookLimit);
+        const inline = wholeResults(context);
+        assert.deepEqual(inline, oneTo(inline.length));
+        assert.ok(inline.length >= 4, `only ${inline.length} results are inline`);
+        assert.ok(context.includes(FACT));
+        assert.doesNotMatch(context, new RegExp(`START-${inline.length + 1} `));
+        assert.deepEqual(await inFile(context), oneTo(12));
+        // The session folder of the host, which the model may read without asking, or the plugin's own.
+        const folder = HOST_LIMITS.sessionOutputs ? path.join(transcript.replace(/\.jsonl$/, ""), HOST_LIMITS.sessionOutputs) : path.join(sb.dataDir, "recall");
+        assert.equal(path.dirname(REST_FILE.exec(context)[1]), folder);
+      })
+    );
+  }
+
+  test("recall uses the configured Claude session root before the transcript is written", { skip: !HOST_LIMITS.sessionOutputs }, async () =>
+    isolated("prompt-session-dir", { HYDRADB_MAX_CONTEXT_CHARS: "5000" }, async ({ sim, sb }) => {
+      serve(sim, 6, 1700);
+      const configDir = path.join(sb.home, "custom-config");
+      const transcriptPath = path.join(configDir, "projects", sb.workspaceName, "p1.jsonl");
+      await fs.mkdir(path.dirname(transcriptPath), { recursive: true });
+      const input = { ...hookInput.userPromptSubmit(sb, "p1", "How was the ledger cutover verified?"), transcript_path: transcriptPath };
+      const hook = await runHook(sb, "user-prompt-submit", input, { env: { CLAUDE_CONFIG_DIR: configDir } });
+      const context = parseStdoutJson(hook.stdout).hookSpecificOutput.additionalContext;
+      assert.deepEqual(await inFile(context), oneTo(6));
+      assert.equal(path.dirname(REST_FILE.exec(context)[1]), path.join(path.dirname(transcriptPath), "p1", HOST_LIMITS.sessionOutputs));
+    })
+  );
+
+  test("recall uses plugin data for unverifiable or linked session paths", { skip: !HOST_LIMITS.sessionOutputs }, async () =>
+    isolated("prompt-unverified", { HYDRADB_MAX_CONTEXT_CHARS: "5000" }, async ({ sim, sb }) => {
+      serve(sim, 6, 1700);
+      const input = hookInput.userPromptSubmit(sb, "p1", "How was the ledger cutover verified?");
+      const trustedDir = path.dirname(input.transcript_path);
+      const otherDir = path.join(sb.base, "other");
+      const linkedProject = path.join(path.dirname(trustedDir), "linked");
+      const sessionDir = path.join(trustedDir, "p1");
+      await fs.mkdir(trustedDir, { recursive: true });
+      await fs.mkdir(otherDir);
+      await fs.symlink(otherDir, linkedProject, "dir");
+      for (const transcriptPath of [
+        path.join(otherDir, "p1.jsonl"),
+        path.join(trustedDir, "different-session.jsonl"),
+        path.join(linkedProject, "p1.jsonl"),
+        path.join(path.dirname(trustedDir), "missing-project", "p1.jsonl")
+      ]) {
+        const hook = await runHook(sb, "user-prompt-submit", { ...input, transcript_path: transcriptPath });
+        const context = parseStdoutJson(hook.stdout).hookSpecificOutput.additionalContext;
+        assert.deepEqual(await inFile(context), oneTo(6));
+        assert.equal(path.dirname(REST_FILE.exec(context)[1]), path.join(sb.dataDir, "recall"));
+      }
+      await fs.symlink(path.join(otherDir, "p1.jsonl"), input.transcript_path);
+      assert.equal(path.dirname(REST_FILE.exec(await injected(sb))[1]), path.join(sb.dataDir, "recall"));
+      await fs.unlink(input.transcript_path);
+      await fs.mkdir(sessionDir);
+      await fs.symlink(otherDir, path.join(sessionDir, HOST_LIMITS.sessionOutputs), "dir");
+      const context = await injected(sb);
+      assert.deepEqual(await inFile(context), oneTo(6));
+      assert.equal(path.dirname(REST_FILE.exec(context)[1]), path.join(sb.dataDir, "recall"));
+      assert.deepEqual(await fs.readdir(otherDir), []);
+    })
+  );
+
+  test("without a transcript the file is in the plugin's data folder, and old files go", async () =>
+    isolated("prompt-data", { HYDRADB_MAX_CONTEXT_CHARS: "5000" }, async ({ sim, sb }) => {
+      serve(sim, 12, 1700);
+      const old = path.join(sb.dataDir, "recall", "hydradb-recall-00000000-0000-4000-8000-000000000000.txt");
+      const unrelated = path.join(sb.dataDir, "recall", "keep.txt");
+      await fs.mkdir(path.dirname(old));
+      await fs.writeFile(old, "old");
+      await fs.utimes(old, new Date(0), new Date(0));
+      await fs.writeFile(unrelated, "keep");
+      await fs.utimes(unrelated, new Date(0), new Date(0));
+      const { transcript_path, ...input } = hookInput.userPromptSubmit(sb, "p1", "How was the ledger cutover verified?");
+      const hook = await runHook(sb, "user-prompt-submit", input);
+      const file = REST_FILE.exec(parseStdoutJson(hook.stdout).hookSpecificOutput.additionalContext)?.[1];
+      assert.equal(path.dirname(file || ""), path.join(sb.dataDir, "recall"));
+      assert.deepEqual((await fs.readdir(path.dirname(file))).sort(), [".gitignore", path.basename(file), "keep.txt"]);
+      assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+    })
+  );
+
+  test("when no file can be written the block does not name one", async () =>
+    isolated("prompt-nofile", { HYDRADB_MAX_CONTEXT_CHARS: "5000" }, async ({ sim, sb }) => {
+      serve(sim, 12, 1700);
+      const { transcript_path: transcript } = hookInput.userPromptSubmit(sb, "p1", "");
+      if (HOST_LIMITS.sessionOutputs) {
+        const blocked = transcript.replace(/\.jsonl$/, "");
+        await fs.mkdir(path.dirname(blocked), { recursive: true });
+        await fs.writeFile(blocked, "not a folder");
+        assert.deepEqual(await inFile(await injected(sb)), oneTo(12));
+        await fs.rm(path.join(sb.dataDir, "recall"), { recursive: true });
+      }
+      await fs.writeFile(path.join(sb.dataDir, "recall"), "not a folder");
+      assert.match(await injected(sb), /\n\[truncated: 10 of 12 results not shown in full; query HydraDB for the rest\]\n<\/hydradb-context>$/);
+    })
+  );
+
+  test("maxContextChars shortens the block when the user sets it", async () =>
+    isolated("prompt-cap", { HYDRADB_MAX_CONTEXT_CHARS: "5000" }, async ({ sim, sb }) => {
+      serve(sim, 6, 1700);
+      const context = await injected(sb);
+      assert.ok(context.length <= 5000, `the block is ${context.length} characters`);
+      assert.deepEqual(wholeResults(context), [1, 2]);
+      assert.deepEqual(await inFile(context), oneTo(6));
+    })
+  );
+
+  test("maxContextChars below its minimum still limits the text", async () =>
+    isolated("prompt-cap-invalid", { HYDRADB_MAX_CONTEXT_CHARS: "300" }, async ({ sim, sb }) => {
+      serve(sim, 6, 1700);
+      const context = await injected(sb);
+      assert.ok(context.length > 4000 && context.length <= 7000, `the block is ${context.length} characters`);
+    })
+  );
+
+  test("query and query --json give every result and fact whole", async () =>
+    isolated("query-prompt", { HYDRADB_MAX_CONTEXT_CHARS: "1200" }, async ({ sim, sb }) => {
+      const llmPrompt = serve(sim, 6, 1700);
+      const text = (await sb.run(["query", "ledger cutover"])).stdout;
+      assert.match(text, /^<hydradb-context>\n[\s\S]*<\/hydradb-context>\n$/);
+      assert.ok(text.includes(`\n${llmPrompt}\n`), "query does not print llm_prompt whole");
+      const json = parseStdoutJson((await sb.run(["query", "--json", "ledger cutover"])).stdout);
+      assert.equal(json.additionalContext, text.trim(), "query --json does not carry the same text");
+      assert.equal(json.memory.chunks.length, 6);
+      assert.equal(json.memory.llmPrompt, undefined, "llm_prompt is in the output twice");
+    })
+  );
+
+  test("query stays within the limit of the host, and query --json is whole", { skip: commandLimit ? false : "the host has no limit" }, async () =>
+    isolated("query-long", { HYDRADB_MAX_MEMORY_RESULTS: "30" }, async ({ sim, sb }) => {
+      const llmPrompt = serve(sim, 30, sizeFor(commandLimit, 30, 1.8));
+      const { stdout } = await sb.run(["query", "ledger cutover"]);
+      assertWithin(stdout, commandLimit);
+      assert.ok(wholeResults(stdout).length >= 12, `only ${wholeResults(stdout).length} results are inline`);
+      assert.deepEqual(await inFile(stdout.trim()), oneTo(30));
+      const json = parseStdoutJson((await sb.run(["query", "--json", "ledger cutover"])).stdout);
+      assert.ok(json.additionalContext.includes(`\n${llmPrompt}\n`));
+    })
+  );
+
+  test("a text in another script stays within the limit of the host", { skip: hookLimit ? false : "the host has no limit" }, async () =>
+    isolated("prompt-script", {}, async ({ sim, sb }) => {
+      const { chunks, llmPrompt } = answerOf(12, sizeFor(hookLimit, 12, 2));
+      sim.setQueryChunks("memory", chunks, llmPrompt.replaceAll("This step was", "この手順は😀"));
+      const context = await injected(sb);
+      assertWithin(context, hookLimit);
+      assert.match(context, /END-1\n/);
+      assert.match(context, REST_FILE);
+    })
+  );
+
+  test("recall with no results injects nothing, and query says that nothing was found", async () =>
+    isolated("prompt-empty", {}, async ({ sim, sb }) => {
+      sim.setResult("query", "empty_list");
+      assert.equal(await injected(sb), "");
+      assert.match((await sb.run(["query", "ledger cutover"])).stdout, /^Memories:\n- none$/m);
+      assert.equal(parseStdoutJson((await sb.run(["query", "--json", "ledger cutover"])).stdout).additionalContext, undefined);
+    })
+  );
+
+  test("recall shows a synced file's text, not the JSON HydraDB stores it in", async () =>
+    isolated("prompt-both", { HYDRADB_SEARCH_MODE: "both" }, async ({ sb }) => {
+      const context = await injected(sb, "When does the release train leave?");
+      assert.match(context, /=== MEMORY CONTEXT ===\n# Instructions\n[\s\S]*\n=== KNOWLEDGE CONTEXT ===\n# Instructions\n/);
+      assert.ok(context.includes("**Original content:**\n# Fixture\nThe release train leaves on Thursdays.\n"));
+      assert.ok(!context.includes("acl_snapshot_signature"));
     })
   );
 

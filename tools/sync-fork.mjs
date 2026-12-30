@@ -26,6 +26,9 @@ import { fileURLToPath } from "node:url";
 // shapes the engine and its unit checks.
 //   name, source    the labels the plugin stores: memory titles and `source` on synced files
 //   envPrefix       the legacy environment prefix the contract assigns to the host, or ""
+//   setupAgent      the --agent id of `npx @hydradb/setup init` for the host
+//   hookLimit       the longest text of a hook that the host passes to the model whole, as
+//   commandLimit    { characters } or { bytes }, and the same for a command; null if not applied
 //   manifests       the JSON manifests scripts/check.mjs parses
 //   inlineHome      the home folder holding the host's inline plugin data
 //   hooks           the host's hooks file, its layout (`nested` or `flat`), and for `flat` the
@@ -42,6 +45,9 @@ const HOSTS = {
     name: "Codex",
     source: "codex-plugin",
     envPrefix: "",
+    setupAgent: "codex",
+    hookLimit: { bytes: 10000 },
+    commandLimit: null,
     manifests: ["plugin.json", ".codex-plugin/plugin.json"],
     inlineHome: ".codex",
     suite: {
@@ -60,6 +66,9 @@ const HOSTS = {
     name: "Grok Build",
     source: "grok-plugin",
     envPrefix: "",
+    setupAgent: "generic",
+    hookLimit: null,
+    commandLimit: { bytes: 20000 },
     suite: {
       // Grok Build loads Claude Code plugins: hooks/hooks.json with CLAUDE_PLUGIN_ROOT (README.md).
       hooks: { file: "hooks/hooks.json", style: "nested" },
@@ -76,6 +85,9 @@ const HOSTS = {
     name: "Muse Code",
     source: "muse-code-plugin",
     envPrefix: "",
+    setupAgent: "generic",
+    hookLimit: null,
+    commandLimit: null,
     suite: {
       // Muse sets no plugin variables: its hooks run ./scripts/run-plugin.sh from the project and
       // its skills run ${CLAUDE_PLUGIN_ROOT:-.}/scripts/plugin.mjs, so the engine keeps its data there.
@@ -96,6 +108,9 @@ const HOSTS = {
     name: "Cursor",
     source: "cursor-plugin",
     envPrefix: "",
+    setupAgent: "cursor",
+    hookLimit: null,
+    commandLimit: null,
     manifests: [".cursor-plugin/plugin.json", ".cursor-plugin/marketplace.json"],
     inlineHome: ".cursor",
     suite: {
@@ -127,6 +142,9 @@ const HOSTS = {
     name: "DeepSeek Harness",
     source: "deepseek-plugin",
     envPrefix: "HYDRA_DEEPSEEK",
+    setupAgent: "generic",
+    hookLimit: null,
+    commandLimit: { bytes: 64000 },
     suite: {
       hooks: { file: "index.js", style: "adapter", async: [] },
       // index.js sets CLAUDE_PLUGIN_ROOT for the engine itself; the host sets no plugin variable.
@@ -156,6 +174,9 @@ const HOSTS = {
     name: "OpenClaw",
     source: "openclaw-plugin",
     envPrefix: "HYDRA_OPENCLAW",
+    setupAgent: "generic",
+    hookLimit: null,
+    commandLimit: null,
     suite: {
       hooks: { file: "index.js", style: "adapter", async: [] },
       env: { root: [], data: [] },
@@ -172,7 +193,8 @@ const HOSTS = {
           before_prompt_build: "user-prompt-submit",
           after_tool_call: "post-tool-use",
           agent_end: "stop",
-          session_start: "session-sync-hook"
+          session_start: "session-sync-hook",
+          gateway_stop: null
         },
         turn: ["session_start", "before_prompt_build", "after_tool_call", "agent_end"],
         edit: "after_tool_call",
@@ -184,6 +206,9 @@ const HOSTS = {
     name: "OpenCode",
     source: "opencode-plugin",
     envPrefix: "",
+    setupAgent: "generic",
+    hookLimit: null,
+    commandLimit: { bytes: 51200 },
     suite: {
       hooks: { file: ".opencode/plugins/hydradb.js", style: "adapter", async: [] },
       env: { root: [], data: [] },
@@ -224,7 +249,7 @@ const ENGINE_FILES = [
   "scripts/lib/workspace-sync.mjs"
 ];
 // The engine's own regression tests, taken by every fork and run by its check command.
-const TEST_FILES = ["tests/engine.test.mjs"];
+const TEST_FILES = ["tests/engine.test.mjs", "tests/recall.test.mjs"];
 // Claude Code's unit checks, taken only by a fork that already runs them.
 const CHECK_FILES = [
   "conformance/README.md",
@@ -417,6 +442,9 @@ function sync({ cc, fork, host: hostId, step }) {
     name: host.name,
     source: host.source,
     envPrefix: host.envPrefix,
+    setupAgent: host.setupAgent,
+    hookLimit: JSON.stringify(host.hookLimit),
+    commandLimit: JSON.stringify(host.commandLimit),
     inlineHome: host.inlineHome,
     hooksFile: host.suite.hooks.file,
     hooksStyle: host.suite.hooks.style,
@@ -433,14 +461,15 @@ function sync({ cc, fork, host: hostId, step }) {
     known: JSON.stringify(host.suite.known || {})
   };
   const groups = (...names) => (file) => names.flatMap((name) => edits[name]?.[file] || []);
-  const engineEdits = groups("shared", ...(withLabel ? ["label"] : []));
+  const engineEdits = groups("shared", `engine:${hostId}`, ...(withLabel ? ["label", `label:${hostId}`] : []));
 
   // a. engine
   write(fork, "scripts/lib/host.mjs", applyEdits("scripts/lib/host.mjs", fill(templates["scripts/lib/host.mjs"].body, values), engineEdits("scripts/lib/host.mjs"), values));
   for (const file of ENGINE_FILES) {
+    if (hostId === "openclaw" && ["scripts/lib/engine-runner.mjs", "scripts/lib/sanitize.mjs"].includes(file)) continue;
     write(fork, file, applyEdits(file, read(cc, file), engineEdits(file), values));
   }
-  for (const file of TEST_FILES) write(fork, file, read(cc, file));
+  for (const file of TEST_FILES) write(fork, file, applyEdits(file, read(cc, file), engineEdits(file), values));
   write(fork, "package.json", withEngineTests(read(fork, "package.json")));
   if (exists(fork, "conformance/runner.mjs")) {
     for (const file of CHECK_FILES) write(fork, file, read(cc, file));
@@ -463,7 +492,7 @@ function sync({ cc, fork, host: hostId, step }) {
   // c. suite
   if (withSuite) {
     write(fork, "e2e/lib/host.mjs", fill(templates["e2e/lib/host.mjs"].body, values));
-    write(fork, "e2e/lib/adapter-driver.mjs", templates["e2e/lib/adapter-driver.mjs"].body);
+    if (hostId !== "openclaw") write(fork, "e2e/lib/adapter-driver.mjs", templates["e2e/lib/adapter-driver.mjs"].body);
     const suiteEdits = groups("suite", `suite:${hostId}`);
     for (const file of SUITE_FILES) write(fork, file, applyEdits(file, read(cc, file), suiteEdits(file), values));
     write(fork, "package.json", packageJson(fork, host));
@@ -472,6 +501,9 @@ function sync({ cc, fork, host: hostId, step }) {
 }
 
 const args = parseArgs(process.argv.slice(2));
+if (args.host === "openclaw") {
+  process.stderr.write("openclaw: use a scratch checkout. Shared sync does not preserve OpenClaw's pending-ingestion commands, session parts, or setup flow.\n");
+}
 sync(args);
 process.stdout.write(`${args.host}: synced ${args.step} into ${args.fork} from ${args.cc} at ${execFileSync("git", ["-C", args.cc, "rev-parse", "--short", "HEAD"], { encoding: "utf8" }).trim()}\n`);
 
@@ -481,7 +513,8 @@ process.stdout.write(`${args.host}: synced ${args.step} into ${args.fork} from $
 // `//@ end`, each line of text prefixed `//| `. `all` replaces every occurrence. `{{key}}` is
 // filled from the host. `//@ template <file>` ... `//@ end` is a whole generated file.
 //
-// Groups: shared (fork additions to the engine, every host), label (stored labels), check and
+// Groups: shared and engine:<host> (fork additions to the engine), label and label:<host> (stored labels
+// and the setup text), check and
 // check:<host> (Claude Code's scripts/check.mjs in the fork), check-without-suite, openapi (the
 // fork's own tests/openapi-query.test.mjs), fork:<host> (fixes to a fork's own files), suite and
 // suite:<host> (Claude Code's e2e/).
@@ -492,7 +525,13 @@ process.stdout.write(`${args.host}: synced ${args.step} into ${args.fork} from $
 //| export const HOST = Object.freeze({
 //|   // The legacy environment prefix this host's users set (CONTRACT §1), read after HYDRADB_*.
 //|   // Empty when the host has none.
-//|   envPrefix: "{{envPrefix}}"
+//|   envPrefix: "{{envPrefix}}",
+//|   // The longest text of a hook and of a command that the host passes to the model whole, in
+//|   // `characters` or `bytes`; null when no host limit is applied.
+//|   hookLimit: {{hookLimit}},
+//|   commandLimit: {{commandLimit}},
+//|   // The folder beside the transcript where the host keeps the long outputs of a session.
+//|   sessionOutputs: ""
 //| });
 //@ end
 
@@ -542,81 +581,6 @@ process.stdout.write(`${args.host}: synced ${args.step} into ${args.fork} from $
 //|       ])
 //|     );
 //|   }
-//@ end
-
-//@ edit shared scripts/lib/hydra/index.mjs
-//# The API puts partial-result warnings in the envelope's meta; recall shows them to the agent.
-//@ find
-//|       return requireResult(
-//|         "/query",
-//|         unwrapAndNormalize(await call("/query", timeoutMs, () => client.query(request, requestOptions(timeoutMs)))),
-//|         (data) => Array.isArray(data.chunks) || data.chunks === null
-//|       );
-//|     },
-//@ replace
-//|       const envelope = await call("/query", timeoutMs, () => client.query(request, requestOptions(timeoutMs)));
-//|       const data = requireResult(
-//|         "/query",
-//|         unwrapAndNormalize(envelope),
-//|         (data) => Array.isArray(data.chunks) || data.chunks === null
-//|       );
-//|       const warnings = snakeCaseKeys(envelope?.meta?.warnings);
-//|       return warnings != null ? { ...data, warnings: data.warnings ?? warnings } : data;
-//|     },
-//@ end
-
-//@ edit shared scripts/lib/hydra-client.mjs
-//# Structured passthrough (tables, metadata, graph scope) is redacted by credential-shaped key.
-//@ find
-//|     .filter(Boolean)
-//|     .slice(0, 3);
-//| }
-//|
-//| function sanitizeNode(node) {
-//@ replace
-//|     .filter(Boolean)
-//|     .slice(0, 3);
-//| }
-//|
-//| // Exact legacy compact aliases preserve support for unsegmented credential
-//| // names without treating ordinary words such as tokenizer as credentials.
-//| const compactCredentialAliases = new Set(
-//|   ["", "access", "refresh", "auth", "authentication", "bearer", "id", "session", "api", "client", "service", "user", "app", "oauth", "db", "database"]
-//|     .flatMap((prefix) => ["password", "token", "secret", "apikey", "authorization", "cookie", "privatekey"]
-//|       .flatMap((suffix) => [prefix + suffix, prefix + suffix + "value", prefix + suffix + "header"]))
-//| );
-//|
-//| // Match complete credential words at the end of a property name rather than
-//| // substrings: token_count and cookie_policy_enabled are metadata, not secrets.
-//| function isCredentialKey(key) {
-//|   const parts = key
-//|     .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
-//|     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
-//|     .toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
-//|   if (parts.length > 1 && ["value", "header"].includes(parts.at(-1))) parts.pop();
-//|   const tail = parts.slice(-3).join("_");
-//|   const pair = parts.slice(-2).join("_");
-//|   return compactCredentialAliases.has(parts.at(-1)) ||
-//|     ["password", "secret", "token", "cookie", "authorization", "apikey", "privatekey"].includes(parts.at(-1)) ||
-//|     ["api_key", "private_key", "secret_key"].includes(pair) || tail === "secret_access_key";
-//| }
-//|
-//| // Preserve structured response extensions without bypassing secret redaction.
-//| function redactStructured(value) {
-//|   if (typeof value === "string") return redactSecrets(value);
-//|   if (Array.isArray(value)) return value.map(redactStructured);
-//|   if (value && typeof value === "object") return Object.fromEntries(
-//|     Object.entries(value).map(([key, entry]) => [
-//|       key,
-//|       isCredentialKey(key)
-//|         ? "[REDACTED]"
-//|         : redactStructured(entry)
-//|     ])
-//|   );
-//|   return value;
-//| }
-//|
-//| function sanitizeNode(node) {
 //@ end
 
 //@ edit shared scripts/lib/hydra-client.mjs
@@ -673,60 +637,169 @@ process.stdout.write(`${args.host}: synced ${args.step} into ${args.fork} from $
 //@ end
 
 //@ edit shared scripts/lib/hydra-client.mjs
-//# A table answer, temporal facts and warnings reach the agent with the chunks.
+//# A table answer and temporal facts reach the agent with the chunks.
 //@ find
 //|   return {
 //|     chunks,
-//|     queryPaths: extractQueryPaths(response),
+//|     ...(response?.warnings?.length ? { warnings: redactStructured(response.warnings) } : {}),
 //@ replace
 //|   return {
 //|     chunks,
 //|     ...(response?.tabular_data != null ? { tabularData: redactStructured(response.tabular_data) } : {}),
 //|     ...(response?.temporal_facts != null ? { temporalFacts: redactStructured(response.temporal_facts) } : {}),
-//|     ...(response?.warnings != null ? { warnings: redactStructured(response.warnings) } : {}),
-//|     queryPaths: extractQueryPaths(response),
+//|     ...(response?.warnings?.length ? { warnings: redactStructured(response.warnings) } : {}),
 //@ end
 
 //@ edit shared scripts/lib/context-format.mjs
-//# Warnings and table data go ahead of the chunks, each bounded on its own.
+//# Keep fallback table data when the server prompt does not already render it.
 //@ find
-//| export function buildContextString(label, result) {
-//|   const lines = [];
-//|
+//|   if (usesServerPrompt(result)) {
+//|     lines.push(`=== ${label} CONTEXT ===`, result.llmPrompt);
 //@ replace
-//| export function buildContextString(label, result) {
-//|   const lines = [];
-//|
-//|   // Put warnings and table data ahead of prose so a long recall cannot hide
-//|   // them. Bound each extension independently as well as the whole block.
-//|   for (const [title, value] of [["WARNINGS", result?.warnings], ["TABLE DATA", result?.tabularData]]) {
-//|     if (value == null || (Array.isArray(value) && !value.length)) continue;
-//|     const rendered = JSON.stringify(value);
-//|     const limit = 700;
-//|     lines.push(`=== ${label} ${title} ===`);
-//|     lines.push(rendered.length > limit ? `${rendered.slice(0, limit)} [additional data omitted]` : rendered);
-//|     lines.push("");
+//|   const prompt = usesServerPrompt(result) ? result.llmPrompt : "";
+//|   const tableStart = prompt.split(PARTS)[0];
+//|   const hasTable = /^\|.+\|\n\|[ :|-]+\|$/m.test(tableStart) || /^## Table query\n\n(?:Counts and lists of the collection[^\n]*\n\n)?\|.+\|\n\|[ :|-]+\|$/m.test(prompt);
+//|   if (result.tabularData != null && !hasTable) {
+//|     const rendered = JSON.stringify(result.tabularData);
+//|     lines.push(`=== ${label} TABLE DATA ===`, truncateMarked(rendered, 700, () => "[additional data omitted]"), "");
 //|   }
 //|
+//|   if (prompt) {
+//|     lines.push(`=== ${label} CONTEXT ===`, prompt);
 //@ end
 
 //@ edit shared scripts/lib/context-format.mjs
-//# A memory answer that is only a table or a warning still gets a section.
+//# An answer that is only a table still gets a section.
 //@ find
-//|   if (memory?.chunks?.length || memory?.queryPaths?.length || memory?.graphContext?.queryPathsDetailed?.length) {
+//|       result?.graphContext?.queryPathsDetailed?.length ||
+//|       result?.warnings?.length
 //@ replace
-//|   if (memory?.chunks?.length || memory?.queryPaths?.length || memory?.graphContext?.queryPathsDetailed?.length || memory?.tabularData != null || memory?.warnings?.length) {
+//|       result?.graphContext?.queryPathsDetailed?.length ||
+//|       result?.tabularData != null ||
+//|       result?.warnings?.length
 //@ end
 
-//@ edit shared scripts/lib/context-format.mjs
-//# A knowledge answer that is only a table or a warning still gets a section.
+//@ edit engine:openclaw scripts/lib/context-format.mjs
+//# OpenClaw passes back only the history it will include with this request.
 //@ find
-//|     knowledge?.graphContext?.queryPathsDetailed?.length
-//|   ) {
+//| const RESULT = new RegExp(`^${RESULT_START}`);
 //@ replace
-//|     knowledge?.graphContext?.queryPathsDetailed?.length ||
-//|     knowledge?.tabularData != null || knowledge?.warnings?.length
-//|   ) {
+//| const RESULT = new RegExp(`^${RESULT_START}`);
+//| const BLOCK_PARTS = new RegExp(`^(?=${RESULT_START}|${SECTION_START}|=== (?:MEMORY|KNOWLEDGE) |</hydradb-context>)`, "m");
+//| const FACTS = /^## (?:Related|Temporal) facts\n/;
+//| const RESULTS_ONLY = /^## (?:Results\n\n.*|Sources\n\n.*\n\n(?:\d+\. \*\*.*(?:\n|$))+)$/;
+//|
+//| const sameResult = (part) =>
+//|   part
+//|     .replace(/^### R?\d+\. /, "")
+//|     .replace(/\*\*Relevance:\*\* [\d.]+/, "")
+//|     .replace(/\*\*Last updated:\*\* \S+/, "")
+//|     .replace(/^turn_count: \d+$/m, "")
+//|     .replace(/\n---\s*$/, "")
+//|     .trim();
+//|
+//| const sameFact = (fact) =>
+//|   fact.replace(/^- \[P\d+\] /, "- ").replace(/ \(relevance [\d.]+\)/, "").replace(/(?: ?\[R?\d+\])+$/m, "").trim();
+//|
+//| const splitFacts = (section) => section.split(/^(?=- )/m);
+//| const LEFT_OUT_NOTE = "Results and facts that are in an earlier hydradb-context block of this conversation are left out here.";
+//|
+//| function onlyNew(result, earlierContext) {
+//|   const earlier = new Set(
+//|     earlierContext.split(BLOCK_PARTS).flatMap((part) => (FACTS.test(part) ? splitFacts(part).map(sameFact) : RESULT.test(part) ? [sameResult(part)] : []))
+//|   );
+//|   let hasNew = false;
+//|   let leftOut = false;
+//|   const parts = result.llmPrompt.split(PARTS).map((part) => {
+//|     if (RESULT.test(part)) {
+//|       const isNew = !earlier.has(sameResult(part));
+//|       hasNew ||= isNew;
+//|       leftOut ||= !isNew;
+//|       return isNew ? part : "";
+//|     }
+//|     if (FACTS.test(part)) {
+//|       const [heading, ...facts] = splitFacts(part);
+//|       const newFacts = facts.filter((fact) => !earlier.has(sameFact(fact)));
+//|       hasNew ||= newFacts.length > 0;
+//|       leftOut ||= newFacts.length < facts.length;
+//|       return newFacts.length ? heading + newFacts.join("") : "";
+//|     }
+//|     hasNew ||= part.startsWith("## ") ? !RESULTS_ONLY.test(part.trim()) : /^(?:## |\|)/m.test(part);
+//|     return part;
+//|   });
+//|   if (!hasNew) return { warnings: result.warnings, tabularData: result.tabularData };
+//|   return leftOut ? { ...result, llmPrompt: `${LEFT_OUT_NOTE}\n${parts.join("")}` } : result;
+//| }
+//@ end
+
+//@ edit engine:openclaw scripts/lib/context-format.mjs
+//@ find
+//| export function buildHydraContextBlock({ query, memory, knowledge, errors, maxContextChars, hostLimit, restPath }) {
+//|   const sections = [["MEMORY", memory], ["KNOWLEDGE", knowledge]]
+//@ replace
+//| export function buildHydraContextBlock({ query, memory, knowledge, errors, maxContextChars, hostLimit, restPath, earlierContext }) {
+//|   if (earlierContext) {
+//|     if (usesServerPrompt(memory)) memory = onlyNew(memory, earlierContext);
+//|     if (usesServerPrompt(knowledge)) knowledge = onlyNew(knowledge, earlierContext);
+//|   }
+//|   const sections = [["MEMORY", memory], ["KNOWLEDGE", knowledge]]
+//@ end
+
+//@ edit engine:openclaw scripts/plugin.mjs
+//@ find
+//|       errors: recall.errors,
+//|       maxContextChars: configResult.config.maxContextChars
+//@ replace
+//|       errors: recall.errors,
+//|       maxContextChars: configResult.config.maxContextChars,
+//|       earlierContext: input.earlier_context
+//@ end
+
+//@ edit engine:openclaw scripts/lib/context-format.mjs
+//# OpenClaw has no host cap; its existing user cap fills remaining room with a preview.
+//@ find
+//| function fitResults(sections, fits, restPath) {
+//@ replace
+//| function fitResults(sections, fits, restPath, allowPreview) {
+//@ end
+
+//@ edit engine:openclaw scripts/lib/context-format.mjs
+//@ find
+//|     ? fitResults(sections, fits, escapeContextTag(restPath || ""))
+//@ replace
+//|     ? fitResults(sections, fits, escapeContextTag(restPath || ""), !hostLimit)
+//@ end
+
+//@ edit engine:openclaw scripts/lib/context-format.mjs
+//@ find
+//|   const best = byRank.find((part) => part.isResult) || byRank[0];
+//|   if (!best.isWhole && !results.some((part) => part.isWhole)) {
+//@ replace
+//|   const best = byRank.find((part) => part.isResult && !part.isWhole) || (results.length ? null : byRank.find((part) => !part.isWhole));
+//|   if (best && (allowPreview || !results.some((part) => part.isWhole))) {
+//@ end
+
+//@ edit suite:openclaw e2e/lib/sandbox.mjs
+//@ find
+//| export async function runAdapter(sandbox, steps, { config = {}, env = {}, timeoutMs = 180000 } = {}) {
+//@ replace
+//| export async function runAdapter(sandbox, steps, { config = {}, env = {}, timeoutMs = 180000, host } = {}) {
+//@ end
+
+//@ edit suite:openclaw e2e/lib/sandbox.mjs
+//@ find
+//|   const plan = { kind: HOST.adapter.kind, root: PLUGIN_ROOT, file: HOST.adapter.file, config, steps };
+//@ replace
+//|   const plan = { kind: HOST.adapter.kind, root: PLUGIN_ROOT, file: HOST.adapter.file, config, host, steps };
+//@ end
+
+//@ edit suite:openclaw e2e/lib/sandbox.mjs
+//@ find
+//|     async cleanup() {
+//|       await fs.rm(base, { recursive: true, force: true });
+//@ replace
+//|     async cleanup() {
+//|       await fs.rm(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 //@ end
 
 //@ edit shared scripts/lib/sanitize.mjs
@@ -924,14 +997,151 @@ process.stdout.write(`${args.host}: synced ${args.step} into ${args.fork} from $
 //|   emitJson({
 //@ end
 
-//@ edit label scripts/plugin.mjs
+//@ edit label scripts/lib/config.mjs
+//# The setup tool writes this plugin's config file for every host but Claude Code with --plugin.
 //@ find
-//| import { formatStatus, loadConfig, PROJECT_CONFIG_FILES } from "./lib/config.mjs";
+//| // The setup choice shown when no API key is set: hosted first, then local. Plain lines with exact
+//| // commands, so an agent can finish setup without the docs. The HydraDB CLI and MCP server print
+//| // the same two options. `init --agent claude-code --claimable` writes the key and database to
+//| // .hydradb-plugin.local.json, which loadConfig reads, and adds the hydradb MCP server to .mcp.json.
+//| export function noApiKeyMessage() {
+//|   return [
+//|     "No API key configured. Choose one option:",
+//|     "1. Hosted HydraDB (recommended):",
+//|     "   No account: npx -y @hydradb/setup@latest init -y --agent claude-code --claimable --email <address>",
+//|     "   Use the person's own email: only they can claim the database. Unclaimed, it is deleted after 3 days.",
+//|     "   With an account: get an API key at https://dashboard.hydradb.com/keys",
+//|     `   Then restart Claude Code. No account: setup writes ${PROJECT_CONFIG_FILES[1]}, which this plugin reads. With a key: set HYDRADB_API_KEY and HYDRADB_DATABASE, or add ${PROJECT_CONFIG_FILES[0]} to the workspace.`,
 //|
 //@ replace
-//| import { formatStatus, loadConfig, PROJECT_CONFIG_FILES } from "./lib/config.mjs";
-//| import { HOST } from "./lib/host.mjs";
+//| // The setup choice shown when no API key is set: hosted first, then local. Plain lines with exact
+//| // commands, so an agent can finish setup without the docs. The HydraDB CLI and MCP server print
+//| // the same two options. With --plugin, the setup tool writes the key and database to
+//| // .hydradb-plugin.local.json, the file this plugin reads, so no manual copy step is needed.
+//| export function noApiKeyMessage() {
+//|   return [
+//|     "No API key configured. Choose one option:",
+//|     "1. Hosted HydraDB (recommended):",
+//|     `   No account: npx -y @hydradb/setup@latest init -y --agent ${HOST.setupAgent} --claimable --plugin --email <address>`,
+//|     "   Use the person's own email: only they can claim the database. Unclaimed, it is deleted after 3 days.",
+//|     `   With an account: npx -y @hydradb/setup@latest init --agent ${HOST.setupAgent} --account --plugin`,
 //|
+//@ end
+
+//@ edit label scripts/lib/hydra/index.mjs
+//@ find
+//| `hydradb-claude-code/${version}`
+//@ replace
+//| `hydradb-{{source}}/${version}`
+//@ end
+
+//@ edit label scripts/lib/host.mjs
+//@ find
+//|
+//|   // The legacy environment prefix
+//@ replace
+//|
+//|   // The `--agent` id for `npx @hydradb/setup init`, printed in the no-API-key setup choice.
+//|   // "generic" where the setup tool has no id for this host.
+//|   setupAgent: "{{setupAgent}}",
+//|   // The legacy environment prefix
+//@ end
+
+//@ edit label tests/engine.test.mjs
+//@ find
+//|   const result = await runHook("session-start", { cwd: tempDir("unset-ws"), env: { CLAUDE_PLUGIN_DATA: tempDir("unset-data") } });
+//@ replace
+//|   // A key without a database: the no-key path prints the setup choice instead (tested below).
+//|   const result = await runHook("session-start", {
+//|     cwd: tempDir("unset-ws"),
+//|     env: { CLAUDE_PLUGIN_DATA: tempDir("unset-data"), HYDRADB_API_KEY: "test-key" }
+//|   });
+//@ end
+
+//@ edit label tests/engine.test.mjs
+//@ find
+//|   "No account: npx -y @hydradb/setup@latest init -y --agent claude-code --claimable --email <address>",
+//@ replace
+//|   "No account: npx -y @hydradb/setup@latest init -y --agent {{setupAgent}} --claimable --plugin --email <address>",
+//@ end
+
+//@ edit label tests/engine.test.mjs
+//@ find
+//|   "With an account: get an API key at https://dashboard.hydradb.com/keys",
+//|   "Then restart Claude Code. No account: setup writes .hydradb-plugin.local.json, which this plugin reads. With a key: set HYDRADB_API_KEY and HYDRADB_DATABASE, or add .hydradb-plugin.json to the workspace.",
+//@ replace
+//|   "With an account: npx -y @hydradb/setup@latest init --agent {{setupAgent}} --account --plugin",
+//@ end
+
+//@ edit label tests/engine.test.mjs
+//@ find
+//| test("the no-key choice names no later migration command", async () => {
+//|   const { noApiKeyMessage } = await import(pathToFileURL(path.join(ROOT, "scripts", "lib", "config.mjs")).href);
+//|   assert.doesNotMatch(noApiKeyMessage(), /A later release/);
+//| });
+//@ replace
+//| test("the key file that setup --plugin writes ({apiKey, tenantId}) configures the plugin", async () => {
+//|   const cwd = tempDir("nokey-local-ws");
+//|   fs.writeFileSync(
+//|     path.join(cwd, ".hydradb-plugin.local.json"),
+//|     JSON.stringify({ apiKey: "test-key", tenantId: "test-db" })
+//|   );
+//|   const start = await runHook("session-start", { cwd, env: { CLAUDE_PLUGIN_DATA: tempDir("nokey-local-data") } });
+//|   const context = JSON.parse(start.stdout).hookSpecificOutput.additionalContext;
+//|   assert.doesNotMatch(context, /not configured/);
+//|   assert.match(context, /HydraDB is active/);
+//| });
+//@ end
+
+//@ edit label tests/engine.test.mjs
+//@ find
+//| fill(`hydradb-claude-code/${version}`)
+//@ replace
+//| fill(`hydradb-{{source}}/${version}`)
+//@ end
+
+//@ edit label:opencode scripts/plugin.mjs
+//# OpenCode never runs session-start, so its prompt hook gives the setup choice.
+//@ find
+//|       reason: client ? "auto-recall-disabled" : "not-configured"
+//|     });
+//|     return;
+//@ replace
+//|       reason: client ? "auto-recall-disabled" : "not-configured"
+//|     });
+//|     // OpenCode never runs session-start, so the prompt hook (chat and the hydradb_recall tool)
+//|     // is where an agent with no API key learns how to set one up.
+//|     if (!configResult.config.apiKey) {
+//|       emitHookContext("UserPromptSubmit", `<hydradb-status>\n${noApiKeyMessage()}\n</hydradb-status>`);
+//|     }
+//|     return;
+//@ end
+
+//@ edit label:opencode tests/engine.test.mjs
+//@ find
+//| test("with an API key but no database, the short
+//@ replace
+//| test("with no API key, the prompt hook OpenCode runs returns the setup choice", async () => {
+//|   const cwd = tempDir("nokey-prompt-ws");
+//|   const env = { CLAUDE_PLUGIN_DATA: tempDir("nokey-prompt-data") };
+//|   for (const extra of [{}, { HYDRADB_AUTO_RECALL: "false" }]) {
+//|     const result = await runHook("user-prompt-submit", {
+//|       cwd,
+//|       env: { ...env, ...extra },
+//|       stdin: JSON.stringify({ session_id: "tool", prompt: "deploy steps" })
+//|     });
+//|     assert.equal(result.code, 0);
+//|     assertNoKeyChoice(JSON.parse(result.stdout).hookSpecificOutput.additionalContext);
+//|   }
+//|   const keyOnly = await runHook("user-prompt-submit", {
+//|     cwd,
+//|     env: { ...env, HYDRADB_API_KEY: "test-key" },
+//|     stdin: JSON.stringify({ session_id: "tool", prompt: "deploy steps" })
+//|   });
+//|   assert.equal(keyOnly.stdout, "", "a key without a database injects nothing, as before");
+//| });
+//|
+//| test("with an API key but no database, the short
 //@ end
 
 //@ edit label scripts/plugin.mjs
@@ -1086,6 +1296,25 @@ process.stdout.write(`${args.host}: synced ${args.step} into ${args.fork} from $
 //|   const result = await client.recallKnowledge("a");
 //|   assert.deepEqual(result.tabularData.records[0], { customerID: 1, customer_id: 2, nestedMap: { fieldID: 3, field_id: 4 } });
 //| });
+//@ end
+
+//@ edit openapi tests/openapi-query.test.mjs
+//@ find
+//| test("agent context includes bounded table and warnings from real recall", async () => {
+//@ replace
+//| test("the server prompt's table is not repeated as structured fallback", async () => {
+//|   const table = "| total |\n| --- |\n| 42 |";
+//|   for (const llm_prompt of [table, `## Table query\n\nCounts and lists of the collection.\n\n${table}`]) {
+//|     const client = new HydraClient({ apiKey: "test-key", tenantId: "db", sdkClient: { query: async () => ({
+//|       success: true, data: { chunks: [], tabular_data: { records: [{ total: 42 }] }, llm_prompt }
+//|     }) } });
+//|     const context = buildHydraContextBlock({ query: "q", knowledge: await client.recallKnowledge("q") });
+//|     assert.ok(context.includes(table));
+//|     assert.doesNotMatch(context, /TABLE DATA/);
+//|   }
+//| });
+//|
+//| test("agent context includes bounded table and warnings from real recall", async () => {
 //@ end
 
 //@ edit openapi tests/openapi-query.test.mjs
@@ -1606,18 +1835,11 @@ process.stdout.write(`${args.host}: synced ${args.step} into ${args.fork} from $
 //|     } },
 //@ end
 
-//@ edit suite e2e/simulated.test.mjs
+//@ edit suite e2e/simulated.test.mjs all
 //@ find
-//|       assert.ok(parseStdoutJson(hook.stdout).hookSpecificOutput.additionalContext.includes(`\n${stored}\n`), "the injected context changed the stored text");
+//| parseStdoutJson(hook.stdout).hookSpecificOutput.additionalContext
 //@ replace
-//|       assert.ok(hookContext(parseStdoutJson(hook.stdout)).includes(`\n${stored}\n`), "the injected context changed the stored text");
-//@ end
-
-//@ edit suite e2e/simulated.test.mjs
-//@ find
-//|       const context = parseStdoutJson(hook.stdout).hookSpecificOutput.additionalContext;
-//@ replace
-//|       const context = hookContext(parseStdoutJson(hook.stdout));
+//| hookContext(parseStdoutJson(hook.stdout))
 //@ end
 
 //@ edit suite e2e/simulated.test.mjs

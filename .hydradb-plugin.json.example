@@ -10,7 +10,6 @@
   "ingestionMode": "memory",
   "recallMode": "fast",
   "graphContext": true,
-  "maxContextChars": 7000,
   "maxMemoryResults": 6,
   "maxKnowledgeResults": 4,
   "requestTimeoutMs": 15000,

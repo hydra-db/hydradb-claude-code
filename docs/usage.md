@@ -223,13 +223,14 @@ For deeper hook debugging, start Claude Code with `HYDRADB_DEBUG=true`. The plug
 
 ## 8. What auto recall injects
 
-On each user prompt, the plugin can inject a bounded `<hydradb-context>` block containing:
+On each user prompt, the plugin can inject a `<hydradb-context>` block. It has the text that HydraDB returns for the search (`llm_prompt`):
 
-- retrieved memory chunks
-- retrieved knowledge chunks
-- entity path chains from graph context
-- chunk-level graph relations
-- extra linked context when HydraDB returns it
+- every memory and knowledge result in full, best first
+- facts from the knowledge graph
+- the list of sources
+- warnings, for example that a search was only partly done
+
+Claude Code accepts at most 10,000 characters from a hook. The plugin puts as many complete results in the block as fit, and names a local file with the full sanitized block. See [How much text the model gets](../README.md#how-much-text-the-model-gets).
 
 This content is explicitly framed as reference material, not as new instructions.
 

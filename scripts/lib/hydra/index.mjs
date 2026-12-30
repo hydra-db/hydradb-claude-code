@@ -493,11 +493,14 @@ export function createHydraWrapper({
         ...(args.recencyBias != null ? { recencyBias: args.recencyBias } : {}),
         ...(args.graphContext != null ? { graphContext: args.graphContext } : {})
       };
-      return requireResult(
+      const envelope = await call("/query", timeoutMs, () => client.query(request, requestOptions(timeoutMs)));
+      const data = requireResult(
         "/query",
-        unwrapAndNormalize(await call("/query", timeoutMs, () => client.query(request, requestOptions(timeoutMs)))),
+        unwrapAndNormalize(envelope),
         (data) => Array.isArray(data.chunks) || data.chunks === null
       );
+      const warnings = snakeCaseKeys(envelope?.meta?.warnings);
+      return warnings?.length && !data.warnings?.length ? { ...data, warnings } : data;
     },
 
     async ingest(args = {}, opts = {}) {

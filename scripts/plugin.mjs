@@ -7,7 +7,8 @@ import path from "node:path";
 import process from "node:process";
 
 import { formatStatus, loadConfig, noApiKeyMessage, PROJECT_CONFIG_FILES } from "./lib/config.mjs";
-import { buildHydraContextBlock } from "./lib/context-format.mjs";
+import { buildHydraContextBlock, usesServerPrompt } from "./lib/context-format.mjs";
+import { HOST } from "./lib/host.mjs";
 import {
   combineRecallErrors,
   DEFAULT_MEMORY_CAPTURE_INSTRUCTIONS,
@@ -357,6 +358,95 @@ async function performRecall(client, config, query) {
   };
 }
 
+const REST_FILE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+async function privateDirectory(folder, create = false) {
+  folder = path.resolve(folder);
+  if (create) {
+    await fs.mkdir(folder, { mode: 0o700 }).catch((error) => {
+      if (error.code !== "EEXIST") throw error;
+    });
+  }
+  const info = await fs.lstat(folder);
+  return info.isDirectory() && (!process.getuid || (info.uid === process.getuid() && !(info.mode & 0o022)));
+}
+
+async function sessionOutputFolder(transcriptPath, sessionId) {
+  if (!HOST.sessionOutputs || typeof transcriptPath !== "string" || !path.isAbsolute(transcriptPath)
+    || path.normalize(transcriptPath) !== transcriptPath || typeof sessionId !== "string" || !/^[\w-]+$/.test(sessionId)) {
+    return "";
+  }
+  const configPath = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
+  if (!path.isAbsolute(configPath)) return "";
+
+  try {
+    const configDir = path.resolve(configPath);
+    if (!await privateDirectory(configDir)) return "";
+    const projects = path.join(await fs.realpath(configDir), "projects");
+    const relative = [path.join(configDir, "projects"), projects]
+      .map((root) => path.relative(root, transcriptPath))
+      .find((entry) => !path.isAbsolute(entry) && entry !== ".." && !entry.startsWith(`..${path.sep}`));
+    const [project, file, ...rest] = relative?.split(path.sep) || [];
+    if (!project || file !== `${sessionId}.jsonl` || rest.length || !await privateDirectory(projects)) return "";
+    const projectDir = path.join(projects, project);
+    if (!await privateDirectory(projectDir)) return "";
+    const transcript = await fs.lstat(path.join(projectDir, file)).catch((error) => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    });
+    if (transcript && !transcript.isFile()) return "";
+    const sessionDir = path.join(projectDir, sessionId);
+    if (!await privateDirectory(sessionDir, true)) return "";
+    const folder = path.join(sessionDir, HOST.sessionOutputs);
+    return await privateDirectory(folder, true) ? folder : "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * The recalled text for the model, no longer than `hostLimit`. When that leaves something out, the
+ * whole text goes to a file that the block names. The file is in the host's folder for the session
+ * when there is one (HOST.sessionOutputs), else for a week in the plugin's data folder.
+ */
+async function recallBlock(recall, { hostLimit, dataDir, transcriptPath, sessionId }) {
+  const block = buildHydraContextBlock({ ...recall, hostLimit });
+  const whole = buildHydraContextBlock({ ...recall, maxContextChars: null });
+  if (block === whole || !(usesServerPrompt(recall.memory) || usesServerPrompt(recall.knowledge))) {
+    return block;
+  }
+
+  const own = path.join(dataDir, "recall");
+  const sessionFolder = await sessionOutputFolder(transcriptPath, sessionId);
+  for (const folder of [sessionFolder, own].filter(Boolean)) {
+    const restPath = path.join(folder, `hydradb-recall-${crypto.randomUUID()}.txt`);
+    const inline = buildHydraContextBlock({ ...recall, hostLimit, restPath });
+    if (inline === block) continue;
+    try {
+      if (folder === own) {
+        if (!await privateDirectory(dataDir) || !await privateDirectory(own, true)) continue;
+        await fs.writeFile(path.join(own, ".gitignore"), "*\n", { flag: "wx" }).catch((error) => {
+          if (error.code !== "EEXIST") throw error;
+        });
+      }
+      await fs.writeFile(restPath, whole, { flag: "wx", mode: 0o600 });
+    } catch {
+      continue;
+    }
+    if (folder === own) {
+      const entries = await fs.readdir(own, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (!entry.isFile() || !/^hydradb-recall-[0-9a-f-]{36}\.txt$/.test(entry.name)) continue;
+        const file = path.join(own, entry.name);
+        const stats = await fs.stat(file).catch(() => null);
+        if (stats && Date.now() - stats.mtimeMs > REST_FILE_TTL_MS) await fs.rm(file, { force: true }).catch(() => {});
+      }
+    }
+    return inline;
+  }
+  return block;
+}
+
 /**
  * Throw when an ingest reported items the server did not accept so the caller retries.
  * @param result object - { acceptedIds, failedIds } from a client ingest call
@@ -694,13 +784,16 @@ async function handleUserPromptSubmit() {
 
   const recall = await performRecall(client, configResult.config, prompt);
 
-  const additionalContext = buildHydraContextBlock({
-    query: prompt,
-    memory: recall.memory,
-    knowledge: recall.knowledge,
-    errors: recall.errors,
-    maxContextChars: configResult.config.maxContextChars
-  });
+  const additionalContext = await recallBlock(
+    {
+      query: prompt,
+      memory: recall.memory,
+      knowledge: recall.knowledge,
+      errors: recall.errors,
+      maxContextChars: configResult.config.maxContextChars
+    },
+    { hostLimit: HOST.hookLimit, dataDir, transcriptPath: input.transcript_path, sessionId: input.session_id }
+  );
 
   state.lastRecall = {
     sessionId: input.session_id || "unknown",
@@ -904,7 +997,7 @@ function formatStatusText(summary) {
     `ingestionMode: ${summary.resolvedConfig.ingestionMode}`,
     `recallMode: ${summary.resolvedConfig.recallMode}`,
     `graphContext: ${summary.resolvedConfig.graphContext}`,
-    `maxContextChars: ${summary.resolvedConfig.maxContextChars}`,
+    `maxContextChars: ${summary.resolvedConfig.maxContextChars ?? "not set"}`,
     `requestTimeoutMs: ${summary.resolvedConfig.requestTimeoutMs}`,
     `writeTimeoutMs: ${summary.resolvedConfig.writeTimeoutMs}`,
     `maxMemoryCharsPerChunk: ${summary.resolvedConfig.maxMemoryCharsPerChunk}`,
@@ -1106,6 +1199,9 @@ function renderRecallText(result) {
     lines.push("");
     lines.push(`errors: ${result.errors.join(" | ")}`);
   }
+  for (const [label, response] of [["memory", result.memory], ["knowledge", result.knowledge]]) {
+    if (response.warnings?.length) lines.push(`${label} warnings: ${JSON.stringify(response.warnings)}`);
+  }
 
   return lines.join("\n");
 }
@@ -1129,13 +1225,22 @@ async function handleRecall(args, commandName = "recall") {
     throw billingError;
   }
   const payload = { query, ...recall };
+  const isServerText = usesServerPrompt(recall.memory) || usesServerPrompt(recall.knowledge);
 
   if (jsonMode) {
-    emitJson(payload);
+    // The block without a limit, for scripts. It has llm_prompt, so the results do not repeat it.
+    emitJson({
+      ...(isServerText ? { additionalContext: buildHydraContextBlock(payload) } : {}),
+      query,
+      ...recall,
+      memory: { ...recall.memory, llmPrompt: undefined },
+      knowledge: { ...recall.knowledge, llmPrompt: undefined }
+    });
     return;
   }
 
-  process.stdout.write(`${renderRecallText(payload)}\n`);
+  const text = isServerText ? await recallBlock(payload, { hostLimit: HOST.commandLimit, dataDir: runtime.dataDir }) : renderRecallText(payload);
+  process.stdout.write(`${text}\n`);
 }
 
 async function handleSyncWorkspace(args) {
