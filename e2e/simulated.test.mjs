@@ -694,6 +694,23 @@ describe("every hook and command against good answers", { concurrency: 8 }, () =
     })
   );
 
+  test("a multiline search echo alone is empty, but facts alongside it are not", async () =>
+    isolated("prompt-multiline-empty", {}, async ({ sim, sb }) => {
+      const query = `${"ledger cutover ".repeat(30).trim()}\n\nWhen was it verified?`;
+      const echo = `# Instructions\n\nThis is the response markdown for the query: ${query}\n\n`;
+      const empty = "No results found for this query.";
+      sim.setQueryResponse("memory", { success: true, data: { chunks: [], llm_prompt: echo + empty } });
+      assert.equal(await injected(sb, query), "");
+      assert.match((await sb.run(["query", query])).stdout, /^Memories:\n- none$/m);
+      assert.equal(parseStdoutJson((await sb.run(["query", "--json", query])).stdout).additionalContext, undefined);
+      sim.setQueryResponse("memory", {
+        success: true,
+        data: { chunks: [], llm_prompt: `${echo}## Related facts\n\n${FACT}\n\n${empty}` }
+      });
+      assert.ok((await injected(sb, query)).includes(FACT));
+    })
+  );
+
   test("recall keeps safe facts and redacts table cells and both warning lists on every output", async () =>
     isolated("prompt-safe-table", { HYDRADB_MAX_CONTEXT_CHARS: "3000" }, async ({ sim, sb }) => {
       const { chunks, llmPrompt } = answerOf(4, 1300);
@@ -735,6 +752,30 @@ describe("every hook and command against good answers", { concurrency: 8 }, () =
       const json = parseStdoutJson((await sb.run(["query", "--json", "ledger cutover"])).stdout);
       assert.deepEqual(json.memory.chunks, []);
       assert.match(json.errors.join(" "), /\/query failed.*The search failed/);
+    })
+  );
+
+  test("a partial query failure reports a bounded diagnostic without failed response data", async () =>
+    isolated("query-partial-http-error", { HYDRADB_SEARCH_MODE: "both" }, async ({ sim, sb }) => {
+      serve(sim, 2, 1000);
+      sim.setQueryResponse("knowledge", {
+        success: false,
+        data: { chunks: [{ chunk_content: "dummy failed result" }], password: "dummy-data-secret" },
+        error: { message: `Knowledge search is temporarily unavailable. ${"Please retry. ".repeat(35)}tail-of-diagnostic`, pwd: "dummy-error-secret" },
+        meta: { credentials: { value: "dummy-meta-secret" } }
+      }, 503);
+      const hook = await injected(sb);
+      const plain = (await sb.run(["query", "ledger cutover"])).stdout;
+      const json = parseStdoutJson((await sb.run(["query", "--json", "ledger cutover"])).stdout);
+      for (const block of [hook, plain, json.additionalContext]) {
+        assert.ok(block.includes(FACT));
+        assert.match(block, /a part of recall was unavailable \(\/query failed with 503: Knowledge search is temporarily unavailable\./);
+        assert.doesNotMatch(block, /dummy-|dummy failed result|tail-of-diagnostic/);
+      }
+      assert.deepEqual(json.knowledge.chunks, []);
+      assert.equal(json.errors.length, 1);
+      assert.ok(json.errors[0].length <= "/query failed with 503: ".length + 160);
+      assert.doesNotMatch(JSON.stringify(json), /dummy-|dummy failed result|tail-of-diagnostic/);
     })
   );
 

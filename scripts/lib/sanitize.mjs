@@ -361,6 +361,11 @@ const SECRET_PATTERNS = [
   },
   {
     label: "bearer",
+    regex: /(\bauthorization\b["']?[ \t]*[:=][ \t]*["']?bearer[ \t]+)[A-Za-z0-9._~+/-]+=*/gi,
+    keep: 1
+  },
+  {
+    label: "bearer",
     regex: /\bBearer\s+[A-Za-z0-9._-]{20,}\b/g
   },
   {
@@ -377,6 +382,10 @@ const SECRET_PATTERNS = [
     // The scheme is at most 32 characters, so a long run of letters and dashes is scanned once.
     regex: /(\b[a-z][a-z0-9+.-]{0,31}:\/\/[^\s:/?#@]*:)[^\s/?#@]+(?=@)/gi,
     keep: 1
+  },
+  {
+    label: "secret-value",
+    regex: new RegExp(String.raw`(\*\*|__)${CREDENTIAL_NAME}(?::\1|\1:)[ \t]*(?:${QUOTED_VALUE}|${BARE_VALUE})`, "gm")
   },
   {
     label: "generic-secret",

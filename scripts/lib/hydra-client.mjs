@@ -435,12 +435,16 @@ function redactPromptText(text, chunks) {
 }
 
 // HydraDB's own Markdown rendering of the whole result, made to be put in a prompt as it is.
-function normalizeLlmPrompt(response, chunks) {
+function normalizeLlmPrompt(response, chunks, query) {
   if (typeof response?.llm_prompt !== "string") {
     return "";
   }
-  const text = normalizeText(response.llm_prompt)
-    .trim()
+  const prompt = normalizeText(response.llm_prompt).trim();
+  if (!chunks.length && typeof query === "string" &&
+      prompt === `# Instructions\n\nThis is the response markdown for the query: ${normalizeText(query)}\n\nNo results found for this query.`) {
+    return "";
+  }
+  const text = prompt
     // The user's message is in the prompt already; do not repeat a long one here.
     .replace(/^(This is the response markdown for the query: .{400}).+$/m, "$1...")
     .replace(/^\{.*"hydradb:\/\/workspace\/.*\}$/gm, unwrapWorkspaceFile);
@@ -452,7 +456,7 @@ function normalizeLlmPrompt(response, chunks) {
 // (scripts/lib/hydra/), which unwraps and snake_cases every SDK response, and
 // the check/golden fixtures are authored snake_case. The polymorphic normalizer
 // is otherwise kept verbatim — it still tolerates the many v1 field spellings.
-export function normalizeRetrievalResponse(response) {
+export function normalizeRetrievalResponse(response, query) {
   const rawChunks = response?.chunks || response?.results || response?.context || [];
   const chunks = Array.isArray(rawChunks)
     ? rawChunks
@@ -471,7 +475,7 @@ export function normalizeRetrievalResponse(response) {
     chunkIdToGroupIds: sanitizeChunkIdToGroupIds(response?.graph_context?.chunk_id_to_group_ids)
   };
 
-  const llmPrompt = normalizeLlmPrompt(response, chunks);
+  const llmPrompt = normalizeLlmPrompt(response, chunks, query);
   return {
     chunks,
     ...(response?.warnings?.length ? { warnings: redactStructured(response.warnings) } : {}),
@@ -544,7 +548,8 @@ export class HydraClient {
           graphContext: options.graphContext ?? true
         },
         { timeoutMs: options.timeoutMs ?? this.requestTimeoutMs }
-      )
+      ),
+      query
     );
   }
 
@@ -561,7 +566,8 @@ export class HydraClient {
           graphContext: options.graphContext ?? true
         },
         { timeoutMs: options.timeoutMs ?? this.requestTimeoutMs }
-      )
+      ),
+      query
     );
   }
 

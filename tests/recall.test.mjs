@@ -24,6 +24,16 @@ test("recall redacts a secret inside llm_prompt", async () => {
   assert.match(context, /The deploy key is \[REDACTED:[^\]]+\] for now/);
 });
 
+test("recall redacts short labeled bearer credentials and bold password values, not unlabelled text", async () => {
+  const context = await promptBlock(answer([
+    "Authorization: Bearer DEMO_DUMMY_42\n**Password:** DEMO_DUMMY_42",
+    "Bearer DEMO_EXAMPLE_42 is a display label.\n**Password policy:** Rotate on Thursday."
+  ]));
+  assert.doesNotMatch(context, /DEMO_DUMMY_42/);
+  assert.match(context, /Authorization: Bearer \[REDACTED:bearer\]\n\[REDACTED:secret-value\]/);
+  assert.ok(context.includes("Bearer DEMO_EXAMPLE_42 is a display label.\n**Password policy:** Rotate on Thursday."));
+});
+
 test("a private key cut off in one result does not remove the next results", async () => {
   const context = await promptBlock(answer(["-----BEGIN RSA PRIVATE KEY-----\nMIIEow", "Trains leave on Thursdays.", "MIIEow\n-----END RSA PRIVATE KEY-----"]));
   assert.match(context, /### 2\. Note[\s\S]*Trains leave on Thursdays\./);
