@@ -466,7 +466,7 @@ function sync({ cc, fork, host: hostId, step }) {
   // a. engine
   write(fork, "scripts/lib/host.mjs", applyEdits("scripts/lib/host.mjs", fill(templates["scripts/lib/host.mjs"].body, values), engineEdits("scripts/lib/host.mjs"), values));
   for (const file of ENGINE_FILES) {
-    if (hostId === "openclaw" && ["scripts/lib/engine-runner.mjs", "scripts/lib/sanitize.mjs"].includes(file)) continue;
+    if (hostId === "openclaw" && file === "scripts/lib/engine-runner.mjs") continue;
     write(fork, file, applyEdits(file, read(cc, file), engineEdits(file), values));
   }
   for (const file of TEST_FILES) write(fork, file, applyEdits(file, read(cc, file), engineEdits(file), values));

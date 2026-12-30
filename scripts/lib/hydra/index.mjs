@@ -11,6 +11,7 @@
 // budgets, and send API-Version: 2 (the SDK does this).
 
 import { readFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { HydraDBClient, HydraDBError, HydraDBTimeoutError } from "../../vendor/hydradb-sdk.mjs";
 import { redactSecrets, registerSecret } from "../sanitize.mjs";
 
@@ -494,13 +495,23 @@ export function createHydraWrapper({
         ...(args.graphContext != null ? { graphContext: args.graphContext } : {})
       };
       const envelope = await call("/query", timeoutMs, () => client.query(request, requestOptions(timeoutMs)));
+      if (isEnvelopeSuccessFalse(envelope)) {
+        const message = redactSecrets(coerceBody(envelope.error ?? envelope.message)).slice(0, 300);
+        throw new HydraWrapperError(`/query failed: ${message || "the server reported failure"}`);
+      }
       const data = requireResult(
         "/query",
         unwrapAndNormalize(envelope),
         (data) => Array.isArray(data.chunks) || data.chunks === null
       );
-      const warnings = snakeCaseKeys(envelope?.meta?.warnings);
-      return warnings?.length && !data.warnings?.length ? { ...data, warnings } : data;
+      const warnings = [];
+      for (const list of [data.warnings, snakeCaseKeys(envelope?.meta?.warnings)]) {
+        if (!Array.isArray(list)) continue;
+        for (const warning of list) {
+          if (!warnings.some((earlier) => isDeepStrictEqual(earlier, warning))) warnings.push(warning);
+        }
+      }
+      return warnings.length ? { ...data, warnings } : data;
     },
 
     async ingest(args = {}, opts = {}) {

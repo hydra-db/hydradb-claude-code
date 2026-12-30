@@ -83,8 +83,10 @@ function relationsForChunk(result, chunk) {
 
 // True when `result` has HydraDB's own text (llm_prompt). A search that found nothing has one too, which
 // is not worth a place in the prompt. Its sentence can also be stored text, so it counts only without chunks.
+const EMPTY_PROMPT = /^(?:# Instructions\n\nThis is the response markdown for the query: [^\n]*\n\n)?No results found for this query\.$/;
+
 export function usesServerPrompt(result) {
-  return Boolean(result?.llmPrompt) && (result.chunks?.length > 0 || !/(?:^|\n\n)No results found for this query\.$/.test(result.llmPrompt));
+  return Boolean(result?.llmPrompt) && (result.chunks?.length > 0 || !EMPTY_PROMPT.test(result.llmPrompt));
 }
 
 // Mirrors HydraDB's documented `buildContextString` reference formatter
@@ -199,6 +201,30 @@ const PARTS = new RegExp(`^(?=${RESULT_START}|${SECTION_START})`, "m");
 const RESULT = new RegExp(`^${RESULT_START}`);
 const escapeContextTag = (text) => text.replace(/<(?=\/?hydradb-context[\s/>])/gi, "<\u200b");
 
+export function splitServerPrompt(text, chunks) {
+  const pieces = text.split(PARTS);
+  const starts = pieces.map((part) => {
+    if (!RESULT.test(part)) return "";
+    const number = Number(/^### R?(\d+)\./.exec(part)?.[1]);
+    const metadata = /^[^\n]+\n((?:- \*\*[^\n]*\n)+)/.exec(part)?.[1];
+    const id = /(?:^- | · )\*\*Id:\*\* ([^\n]+?)(?: · |\n)/m.exec(metadata || "")?.[1];
+    const chunk = chunks?.[number - 1];
+    return id && chunk && (id === chunk.sourceId || id === chunk.chunkUuid) ? `${number}:${id}` : "";
+  });
+  const seen = new Map();
+  for (const start of starts) if (start) seen.set(start, (seen.get(start) || 0) + 1);
+  const parts = [];
+  for (const [i, piece] of pieces.entries()) {
+    const isResult = Boolean(starts[i]) && seen.get(starts[i]) === 1;
+    if (parts.length && RESULT.test(piece) && !isResult) {
+      parts.at(-1).text += piece;
+    } else {
+      parts.push({ text: piece, isResult });
+    }
+  }
+  return parts;
+}
+
 function fitText(text, fits, describe) {
   if (fits(text)) return text;
   let lo = 1;
@@ -220,14 +246,14 @@ function fitText(text, fits, describe) {
 // The sections within the output budget: the best results of each, all complete, and a
 // note that says what is left out. Short text that is in no result, such as facts, goes in before them.
 function fitResults(sections, fits, restPath) {
-  const whole = sections.join("\n\n");
+  const whole = sections.map(({ text }) => text).join("\n\n");
   if (fits(whole)) return whole;
 
-  const parts = sections.flatMap((section) =>
-    `${section}\n\n`.split(PARTS).map((text, index) => {
-      const isResult = RESULT.test(text);
-      return { text, isResult, rank: !isResult && fits(text.repeat(4)) ? 0 : index };
-    })
+  const parts = sections.flatMap(({ text, chunks }) =>
+    splitServerPrompt(`${text}\n\n`, chunks).map((part, index) => ({
+      ...part,
+      rank: /^## Sources\n/.test(part.text) ? Infinity : !part.isResult && fits(part.text.repeat(4)) ? 0 : index + 1
+    }))
   );
   const results = parts.filter((part) => part.isResult);
   const note = () => {
@@ -270,8 +296,8 @@ export function buildHydraContextBlock({ query, memory, knowledge, errors, maxCo
       result?.graphContext?.queryPathsDetailed?.length ||
       result?.warnings?.length
     )
-    .map(([label, result]) => escapeContextTag(buildContextString(label, result)))
-    .filter(Boolean);
+    .map(([label, result]) => ({ text: escapeContextTag(buildContextString(label, result)), chunks: result.chunks }))
+    .filter(({ text }) => text);
 
   if (!sections.length && !(errors || []).length) {
     return "";
@@ -306,7 +332,7 @@ export function buildHydraContextBlock({ query, memory, knowledge, errors, maxCo
   const fits = (text) => text.length <= maxBodyChars && Buffer.byteLength(text) <= maxBodyBytes;
   lines.push(isServerText
     ? fitResults(sections, fits, escapeContextTag(restPath || ""))
-    : fitText(sections.join("\n\n"), fits, blockCutMarker));
+    : fitText(sections.map(({ text }) => text).join("\n\n"), fits, blockCutMarker));
   lines.push(footer);
   return lines.join("\n");
 }

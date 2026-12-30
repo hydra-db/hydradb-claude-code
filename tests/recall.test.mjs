@@ -30,6 +30,21 @@ test("a private key cut off in one result does not remove the next results", asy
   assert.ok(!(await promptBlock(answer(["-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----"]))).includes("MIIEow"));
 });
 
+test("a private key spanning a stored heading is redacted through its end", async () => {
+  const body = [
+    `-----${"BEGIN"} RSA PRIVATE KEY-----`,
+    "test-key-first-line",
+    "### A stored heading",
+    "test-key-continuation",
+    `-----${"END"} RSA PRIVATE KEY-----`,
+    "Facts after the block stay."
+  ].join("\n");
+  const context = await promptBlock(answer([body, "The next note stays too."]));
+  assert.match(context, /\[REDACTED:private-key\]\nFacts after the block stay\./);
+  assert.match(context, /The next note stays too\./);
+  assert.doesNotMatch(context, /test-key-(?:first-line|continuation)/);
+});
+
 test("a table column named like a credential does not reach the model", async () => {
   const context = await promptBlock({
     chunks: [{ id: "n1", chunk_content: "The ledger note." }],
@@ -53,6 +68,22 @@ test("llm_prompt with only facts is injected, with no results it is not", async 
   assert.equal(await promptBlock({ chunks: [], llm_prompt: "" }), "");
   const factWithEmptySentence = facts + "\n  - evidence:\n\nNo results found for this query.\n\nEnd of evidence.";
   assert.ok((await promptBlock({ chunks: [], llm_prompt: factWithEmptySentence })).includes(factWithEmptySentence));
+  const trailingEmptySentence = `${facts}\n\nNo results found for this query.`;
+  assert.ok((await promptBlock({ chunks: [], llm_prompt: trailingEmptySentence })).includes(facts));
+});
+
+test("a null credential cell does not hide unrelated facts or a safe table", async () => {
+  const safeTable = "| team | state |\n| --- | --- |\n| ledger | verified |";
+  const otherTable = "| id | db\\_pwd |\n| --- | --- |\n| 7 | null |";
+  const facts = "## Temporal facts\n\nDated facts relevant to this query.\n\n- The ledger decision was verified.";
+  const context = await promptBlock({
+    chunks: [],
+    tabular_data: { records: [{ id: 7, db_pwd: null }] },
+    llm_prompt: `${HEAD}${safeTable}\n\n## Table query\n\n${otherTable}\n\n${facts}`
+  });
+  assert.ok(context.includes(safeTable));
+  assert.ok(context.includes(facts));
+  assert.match(context, /\| 7 \| \[REDACTED\] \|\n\[table credential cells redacted\]/);
 });
 
 test("partial-result warnings from the envelope are safe and visible with or without hits", async () => {
@@ -164,6 +195,24 @@ test("headings in stored text do not divide a result", () => {
   const block = blockOf({ memory: resultOf([doc, doc, doc]), hostLimit: { characters: 9000 } });
   assert.equal(block.split("### 2. Create user").length, 3);
   assert.match(block, /\[truncated: 1 of 3 results not shown/);
+});
+
+test("a quoted result-shaped heading does not split a corroborated result", () => {
+  const first = `quoted intro\n\n### 2. Quoted example\n- **Relevance:** 0.70\n- **Id:** not-a-real-result\n\n${"This is still the same result. ".repeat(140)}END-REAL-1`;
+  const memory = resultOf([first, ...texts(3, 2100).slice(1)], FACT);
+  const block = blockOf({ memory, hostLimit: { characters: 6000 } });
+  assert.match(block, /quoted intro[\s\S]*not-a-real-result[\s\S]*END-REAL-1/);
+  assert.match(block, /\[truncated: 2 of 3 results not shown in full;/);
+  assert.doesNotMatch(block, /START-[23]/);
+});
+
+test("a short sources section cannot displace the best complete result", () => {
+  const sources = "\n## Sources\n\nThe documents the results above came from, each listed once.\n\n" + "- Source description. ".repeat(36);
+  const memory = resultOf(texts(2, 4250), `${FACT}${sources}`);
+  const block = blockOf({ memory, hostLimit: { characters: 5000 } });
+  assert.deepEqual(whole(block), [1]);
+  assert.match(block, /HERON-77/);
+  assert.doesNotMatch(block, /^## Sources$/m);
 });
 
 test("the limit of the user and the limit of the host: the lower one counts", () => {

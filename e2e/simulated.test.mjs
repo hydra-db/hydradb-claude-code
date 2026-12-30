@@ -637,6 +637,18 @@ describe("every hook and command against good answers", { concurrency: 8 }, () =
     })
   );
 
+  test("a nonnumeric maxContextChars reports its error and still limits the text", async () =>
+    isolated("prompt-cap-invalid-number", { HYDRADB_MAX_CONTEXT_CHARS: "not-a-number" }, async ({ sim, sb }) => {
+      serve(sim, 6, 1700);
+      const context = await injected(sb);
+      assert.ok(context.length > 4000 && context.length <= 7000, `the block is ${context.length} characters`);
+      const status = await sb.run(["status", "--json"]);
+      const payload = parseStdoutJson(status.stdout);
+      assert.equal(payload.resolvedConfig.maxContextChars, 7000);
+      assert.ok(payload.errors.includes("maxContextChars must be a number"));
+    })
+  );
+
   test("query and query --json give every result and fact whole", async () =>
     isolated("query-prompt", { HYDRADB_MAX_CONTEXT_CHARS: "1200" }, async ({ sim, sb }) => {
       const llmPrompt = serve(sim, 6, 1700);
@@ -679,6 +691,50 @@ describe("every hook and command against good answers", { concurrency: 8 }, () =
       assert.equal(await injected(sb), "");
       assert.match((await sb.run(["query", "ledger cutover"])).stdout, /^Memories:\n- none$/m);
       assert.equal(parseStdoutJson((await sb.run(["query", "--json", "ledger cutover"])).stdout).additionalContext, undefined);
+    })
+  );
+
+  test("recall keeps safe facts and redacts table cells and both warning lists on every output", async () =>
+    isolated("prompt-safe-table", { HYDRADB_MAX_CONTEXT_CHARS: "3000" }, async ({ sim, sb }) => {
+      const { chunks, llmPrompt } = answerOf(4, 1300);
+      const values = { service: "ledger", db_pwd: "dummy-pwd", app_passwd: "dummy-passwd", credentials: "dummy-credential" };
+      const table = "## Table query\n\n| service | db\\_pwd | app\\_passwd | credentials |\n| --- | --- | --- | --- |\n"
+        + `| ${Object.values(values).join(" | ")} |\n\n`;
+      const common = { code: "PARTIAL", message: "Some results were unavailable" };
+      sim.setQueryResponse("memory", {
+        success: true,
+        data: { chunks, llm_prompt: `${table}${llmPrompt}`, tabular_data: { records: [values] }, warnings: [common, { code: "ENGINE", pwd: "dummy-data-credential" }] },
+        meta: { warnings: [{ message: common.message, code: common.code }, { code: "ENVELOPE", rawCredentials: "dummy-meta-credential" }] }
+      });
+      const hook = await injected(sb);
+      const exported = await sb.run(["query", "--json", "ledger cutover"]);
+      const json = parseStdoutJson(exported.stdout);
+      const plain = (await sb.run(["query", "ledger cutover"])).stdout;
+      const file = await fs.readFile(REST_FILE.exec(hook)?.[1] ?? "no file named", "utf8");
+      for (const text of [hook, file, plain, exported.stdout]) {
+        assert.doesNotMatch(text, /dummy-/);
+        assert.ok(text.includes(FACT));
+        for (const code of ["PARTIAL", "ENGINE", "ENVELOPE"]) assert.match(text, new RegExp(code));
+      }
+      for (const text of [file, plain, json.additionalContext]) {
+        assert.match(text, /table credential cells redacted/);
+        assert.match(text, /\| ledger \|/);
+        assert.equal(text.match(/Some results were unavailable/g)?.length, 1);
+      }
+      assert.equal(json.memory.warnings.length, 3);
+    })
+  );
+
+  test("a failed 200 query reports an error instead of placeholder hits", async () =>
+    isolated("query-failed-envelope", {}, async ({ sim, sb }) => {
+      const { chunks, llmPrompt } = answerOf(1, 200);
+      sim.setQueryResponse("memory", { success: false, error: { message: "The search failed" }, data: { chunks, llm_prompt: llmPrompt } });
+      const hook = await injected(sb);
+      assert.match(hook, /note: recall was unavailable \(/);
+      assert.doesNotMatch(hook, /START-1/);
+      const json = parseStdoutJson((await sb.run(["query", "--json", "ledger cutover"])).stdout);
+      assert.deepEqual(json.memory.chunks, []);
+      assert.match(json.errors.join(" "), /\/query failed.*The search failed/);
     })
   );
 
